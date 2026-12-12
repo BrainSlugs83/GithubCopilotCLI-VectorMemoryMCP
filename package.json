@@ -12,6 +12,7 @@
     "embed-worker.js",
     "embed-pool.js",
     "lib.js",
+    "homes.js",
     "server-deps.json",
     "LICENSE",
     "README.md"

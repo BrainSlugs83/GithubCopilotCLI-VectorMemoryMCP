@@ -1664,3 +1664,23 @@ describe("classifyServer", () => {
     assert.match(bare.message, /HTTP 500/);
   });
 });
+// --- Packaging: everything shipped code imports must ship too ---
+
+describe("package files", () => {
+  it("includes every local module that shipped code imports", async () => {
+    const { readFileSync } = await import("node:fs");
+    const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf-8"));
+    const shipped = new Set(pkg.files);
+    const missing = [];
+    for (const file of pkg.files.filter((f) => f.endsWith(".js"))) {
+      const src = readFileSync(new URL(`./${file}`, import.meta.url), "utf-8");
+      for (const [, dep] of src.matchAll(/(?:from|import)\s*\(?\s*["']\.\/([^"']+)["']/g)) {
+        if (!shipped.has(dep)) missing.push(`${file} -> ${dep}`);
+      }
+      for (const [, dep] of src.matchAll(/new Worker\(join\(__dirname, "([^"]+)"\)\)/g)) {
+        if (!shipped.has(dep)) missing.push(`${file} -> ${dep}`);
+      }
+    }
+    assert.deepEqual(missing, []);
+  });
+});

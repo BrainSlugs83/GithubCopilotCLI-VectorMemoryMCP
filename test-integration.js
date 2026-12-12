@@ -39,8 +39,8 @@ function notification(method, params = {}) {
  * Spawns the MCP proxy, performs the initialize handshake, and returns
  * a helper object for sending tool calls and reading responses.
  */
-function createMcpClient(env = {}) {
-  const child = spawn(process.execPath, [INDEX_JS], {
+function createMcpClient(env = {}, indexJs = INDEX_JS) {
+  const child = spawn(process.execPath, [indexJs], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, ...env },
     windowsHide: true,
@@ -406,5 +406,39 @@ describe("MCP proxy facing a pre-v2 server", { timeout: 120_000 }, () => {
     await sleep(2000);
     assert.equal(listeningPid(port), process.pid, "the fake server should still own the port");
     assert.ok(hits.includes("/ping"), "the proxy should have identified it through /ping");
+  });
+});
+// --- The package as npm installs it ---
+
+describe("packed npm install", { timeout: 600_000 }, () => {
+  let dir, home, client, port;
+
+  before(async () => {
+    dir = mkdtempSync(join(tmpdir(), "vector-memory-pack-"));
+    const npm = (args) => execSync(`npm ${args}`, { cwd: dir, encoding: "utf-8", windowsHide: true, stdio: "pipe" });
+    const tarball = npm(`pack "${__dirname}" --pack-destination "${dir}" --silent`).trim().split(/\r?\n/).pop();
+    npm(`install "${join(dir, tarball)}" --no-audit --no-fund --silent`);
+    home = makeHome([DONUTS]);
+    port = await freePort();
+    client = createMcpClient(
+      { COPILOT_HOME: home, VECTOR_MEMORY_PORT: String(port), VECTOR_MEMORY_IDLE_TIMEOUT: "0" },
+      join(dir, "node_modules", "ghcp-cli-vector-memory-mcp", "index.js"),
+    );
+  });
+
+  after(async () => {
+    client?.kill();
+    await sleep(500);
+    killPort(port);
+    for (const d of [dir, home]) rmSync(d, { recursive: true, force: true });
+  });
+
+  it("starts, lists its tools, and searches", async () => {
+    const init = await client.initialize();
+    assert.ok(init.result?.protocolVersion, `initialize failed: ${JSON.stringify(init).slice(0, 300)}`);
+    const tools = (await client.listTools()).result.tools.map((t) => t.name).sort();
+    assert.deepEqual(tools, ["vector_reindex", "vector_search"]);
+    const text = toolText(await client.callTool("vector_search", { query: "donut stash" }, FIRST_CALL_MS));
+    assert.match(text, /dumpster behind the bakery/, text.slice(0, 300));
   });
 });
