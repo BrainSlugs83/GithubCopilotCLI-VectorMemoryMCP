@@ -201,7 +201,7 @@ copilot.exe ──STDIO──▶ index.js (proxy) ──HTTP──▶ vector-mem
 - **Every call names its home**: the HTTP API (`/v2/ping`, `/v2/search`, `/v2/reindex`) requires an absolute `home`, and the first call from a home registers it. An index is only ever created in a directory that already has a `session-store.db`.
 - **Lazy init**: ONNX model only loads after winning the singleton race. Losers exit in about 500ms.
 - **Idle shutdown**: Each home is released after 5 minutes without a call or new session content (never while a request or index run is in progress). The server exits when no home is left. The proxy re-launches it on next use.
-- **Strict versions**: The HTTP API is versioned (protocol 2). A proxy and server on different protocols refuse each other with a clear message instead of guessing, and neither one ever kills the other.
+- **Strict versions, newest wins**: The HTTP API is versioned (protocol 2). A newer server replaces an older-protocol server of the same user (old sessions keep pinging theirs, so it would otherwise never exit); sessions still on the old version get a clear "restart this Copilot session" error instead of results. A server never replaces a newer-protocol server or another user's.
 - **Self-healing**: Detects and deletes corrupt/truncated model files, re-downloads automatically. Retries with backoff for Windows Defender file locks.
 
 ## Development
@@ -317,10 +317,11 @@ lsof -i :31337
 
 ### Version mismatch
 
-**Error:** `An older vector-memory server (1.6.x, pre-v2 protocol) is running on port N`
 **Error:** `This vector-memory server is X (protocol 2) and needs a matching proxy ... Restart this Copilot session.`
 
-Copilot sessions started before an update still run the old version, and old and new versions refuse to work with each other. Restart the Copilot sessions that were open before the update. The old server exits on its own a few minutes after its last session closes, and the next session starts the new one.
+Copilot sessions started before an update still run the old version. The first updated session replaces the old server, and from then on the old sessions get this error. Restart them to pick up the new version.
+
+**Error:** `A newer vector-memory server (X) is running on port N. Restart this Copilot session.`: the opposite case; this session is the old one.
 
 **Warning:** `server version X differs from proxy version Y`: both speak the same protocol, so it keeps working. Restart old sessions when convenient.
 

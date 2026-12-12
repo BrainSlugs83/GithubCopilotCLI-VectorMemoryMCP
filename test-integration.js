@@ -11,7 +11,7 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { execSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
@@ -360,52 +360,86 @@ describe("MCP proxy, two homes share one server", { timeout: 900_000 }, () => {
 
 // --- Old server on the port ---
 
-describe("MCP proxy facing a pre-v2 server", { timeout: 120_000 }, () => {
-  let fake, port, home, client;
-  const hits = [];
+/**
+ * Starts a stand-in for vector-memory 1.6.0 in its own process: it answers /ping, and its
+ * search answers the 1.6.0 health check; it knows nothing about /v2. Resolves its process.
+ */
+async function startLegacyServer(port) {
+  const dir = mkdtempSync(join(tmpdir(), "vector-memory-legacy-"));
+  const script = join(dir, "vector-memory-server.js");
+  writeFileSync(script, `
+    import { createServer } from "node:http";
+    import { userInfo } from "node:os";
+    createServer((req, res) => {
+      res.writeHead(req.url === "/ping" || req.url === "/search" ? 200 : 404, { "Content-Type": "application/json" });
+      if (req.url === "/ping") res.end(JSON.stringify({ ok: true, user: userInfo().username, version: "1.6.0" }));
+      else if (req.url === "/search") res.end("[]");
+      else res.end();
+    }).listen(${port}, "127.0.0.1", () => process.stdout.write("listening\\n"));
+  `);
+  const child = spawn(process.execPath, [script], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+  await new Promise((resolve) => child.stdout.once("data", resolve));
+  child.exited = new Promise((resolve) => child.once("exit", resolve));
+  child.dir = dir;
+  return child;
+}
+
+describe("a pre-v2 server on the port is replaced", { timeout: 600_000 }, () => {
+  let port, home, legacy, client;
 
   before(async () => {
     port = await freePort();
     home = makeHome([DONUTS]);
-    // Stands in for vector-memory 1.6.x: answers /ping, knows nothing about /v2.
-    fake = createServer((req, res) => {
-      hits.push(req.url);
-      if (req.url === "/ping") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, user: process.env.USERNAME, version: "1.6.1", ready: true }));
-      } else {
-        res.writeHead(404);
-        res.end();
-      }
-    });
-    await new Promise((r) => fake.listen(port, "127.0.0.1", r));
-    client = createMcpClient({ COPILOT_HOME: home, VECTOR_MEMORY_PORT: String(port), VECTOR_MEMORY_IDLE_TIMEOUT: "0" });
-    await client.initialize();
   });
 
   after(async () => {
     client?.kill();
-    await new Promise((r) => fake.close(r));
+    legacy?.kill();
+    await sleep(500);
+    killPort(port);
     rmSync(home, { recursive: true, force: true });
+    if (legacy) rmSync(legacy.dir, { recursive: true, force: true });
   });
 
-  it("vector_search reports the old server instead of using it", async () => {
-    const text = toolText(await client.callTool("vector_search", { query: "donuts" }, 60_000));
-    assert.match(text, /1\.6\.1/);
-    assert.match(text, /older|pre-v2|protocol/i);
+  it("a new server takes over the port from it", async () => {
+    legacy = await startLegacyServer(port);
+    const server = spawn(process.execPath, [SERVER_JS], {
+      env: { ...process.env, VECTOR_MEMORY_PORT: String(port), VECTOR_MEMORY_IDLE_TIMEOUT: "1" },
+      stdio: "ignore",
+      windowsHide: true,
+      detached: true,
+    });
+    server.unref();
+    assert.ok(await waitFor(async () => (await post(port, "/v2/health", {}))?.body?.protocol === 2, 30_000), "the new server should own the port");
+    await legacy.exited;
+    assert.equal(listeningPid(port), server.pid);
+    killPort(port);
+    assert.ok(await waitFor(() => listeningPid(port) === null, 10_000));
   });
 
-  it("a new server started on its port refuses to take over", async () => {
-    const { code, stderr } = await runServer(port);
-    assert.equal(code, 1);
-    assert.match(stderr, /older vector-memory server \(1\.6\.1, pre-v2 protocol\)/);
-    assert.equal(listeningPid(port), process.pid, "the old server should still own the port");
+  it("a v2 proxy that finds it launches a replacement and searches", async () => {
+    legacy = await startLegacyServer(port);
+    client = createMcpClient({ COPILOT_HOME: home, VECTOR_MEMORY_PORT: String(port), VECTOR_MEMORY_IDLE_TIMEOUT: "0" });
+    await client.initialize();
+    const text = toolText(await client.callTool("vector_search", { query: "donut stash" }, FIRST_CALL_MS));
+    assert.match(text, /dumpster behind the bakery/, text.slice(0, 300));
+    await legacy.exited;
   });
 
-  it("never launches a server over it and never kills it", async () => {
-    await sleep(2000);
-    assert.equal(listeningPid(port), process.pid, "the fake server should still own the port");
-    assert.ok(hits.includes("/ping"), "the proxy should have identified it through /ping");
+  it("an old server started next to the new one backs off instead of killing it", async () => {
+    const owner = listeningPid(port);
+    // The exact checks a 1.6.0 server makes before deciding to kill a port's owner:
+    const ping = await post(port, "/ping", {});
+    assert.equal(ping.body.ok, true);
+    const health = await post(port, "/search", { query: "health check", limit: 1 });
+    assert.ok(Array.isArray(health.body), "1.6.0 treats an array as healthy");
+    assert.equal(listeningPid(port), owner);
+  });
+
+  it("an old session's searches get told to restart", async () => {
+    const res = await post(port, "/search", { query: "donuts", limit: 10 });
+    assert.equal(res.status, 426);
+    assert.match(res.body.error, /Restart this Copilot session/);
   });
 });
 // --- The package as npm installs it ---

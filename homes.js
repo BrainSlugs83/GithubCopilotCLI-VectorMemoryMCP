@@ -166,10 +166,21 @@ export class HomeRegistry {
     if (this.#homes.size === 0) this.#opts.onEmpty();
   }
 }
+export const PROTOCOL = 2;
+
+function otherUser(port, owner, user) {
+  return {
+    action: "fail",
+    message: `Port ${port} is owned by user "${owner}" (expected "${user}"). ` +
+      "Set VECTOR_MEMORY_PORT to a unique port in this home's mcp-config.json.",
+  };
+}
+
 /**
  * The proxy's decision about what answers on its port, from its /v2/ping reply (null: no
- * answer) and, after a 404, the legacy /ping reply. Never launches over a live server.
- * @returns {{ action: "use", warning?: string } | { action: "launch" } | { action: "fail", message: string }}
+ * answer) and, after a 404, the legacy /ping reply. Launches over a live server only to replace
+ * this user's older-protocol one (the new server does the replacing).
+ * @returns {{ action: "use", warning?: string } | { action: "launch", note?: string } | { action: "fail", message: string }}
  */
 export function classifyServer({ v2, legacy, user, version, port }) {
   if (!v2) return { action: "launch" };
@@ -180,24 +191,58 @@ export function classifyServer({ v2, legacy, user, version, port }) {
   };
   if (v2.status === 404) {
     if (!legacy?.body?.ok) return notOurs;
+    if (legacy.body.user && legacy.body.user !== user) return otherUser(port, legacy.body.user, user);
+    // A new server replaces it; sessions still on the old version are told to restart.
     return {
-      action: "fail",
-      message: `An older vector-memory server (${legacy.body.version ?? "unknown version"}, pre-v2 protocol) ` +
-        `is running on port ${port}. Close the Copilot sessions still using the old version; ` +
-        "it exits on its own a few minutes after they close.",
+      action: "launch",
+      note: `An older vector-memory server (${legacy.body.version ?? "unknown version"}) is on port ${port}; replacing it.`,
     };
   }
   if (v2.status !== 200) return { action: "fail", message: v2.body?.error ?? `vector-memory server error (HTTP ${v2.status}).` };
-  if (!v2.body?.ok || v2.body.protocol !== 2) return notOurs;
-  if (v2.body.user && v2.body.user !== user) {
+  if (!v2.body?.ok || typeof v2.body.protocol !== "number") return notOurs;
+  if (v2.body.user && v2.body.user !== user) return otherUser(port, v2.body.user, user);
+  if (v2.body.protocol > PROTOCOL) {
     return {
       action: "fail",
-      message: `Port ${port} is owned by user "${v2.body.user}" (expected "${user}"). ` +
-        "Set VECTOR_MEMORY_PORT to a unique port in this home's mcp-config.json.",
+      message: `A newer vector-memory server (${v2.body.version}) is running on port ${port}. Restart this Copilot session.`,
     };
   }
   if (v2.body.version !== version) {
     return { action: "use", warning: `server version ${v2.body.version} differs from proxy version ${version}.` };
   }
   return { action: "use" };
+}
+/**
+ * The server's decision about whoever already holds its port.
+ * owner: its legacy /ping reply (null: no answer). health: its /v2/health reply, fetched
+ * only for a same-protocol owner. Never replaces another user's or a newer-protocol server.
+ * @returns {{ action: "backoff" } | { action: "replace", message: string } | { action: "fatal", message: string }}
+ */
+export function decideTakeover({ owner, health, isOurProcess, processName, commandLine, user, port, pid, protocol }) {
+  if (!owner?.ok) {
+    if (isOurProcess) return { action: "replace", message: `Existing server (PID: ${pid}) is not responding. Taking over.` };
+    return {
+      action: "fatal",
+      message: `Port ${port} already in use by ${processName ?? "unknown"} (PID: ${pid ?? "unknown"})\n` +
+        `  Command: ${commandLine ?? "(no command line)"}\n` +
+        "  Cannot start vector-memory server. Free the port or set VECTOR_MEMORY_PORT.",
+    };
+  }
+  if (owner.user && owner.user !== user) {
+    return { action: "fatal", message: `Port ${port} is held by user "${owner.user}"'s vector-memory server. Set VECTOR_MEMORY_PORT.` };
+  }
+  const ownerProtocol = owner.protocol ?? 1;
+  if (ownerProtocol > protocol) {
+    return { action: "fatal", message: `A newer vector-memory server (${owner.version}) holds port ${port}. Not replacing it.` };
+  }
+  if (ownerProtocol === protocol) {
+    if (health?.ok === true && health.healthy !== false) return { action: "backoff" };
+    return { action: "replace", message: `Existing server (PID: ${pid}) responds but its embedding worker is broken. Taking over.` };
+  }
+  if (!pid) return { action: "fatal", message: `An older vector-memory server holds port ${port}, but its PID is unknown, so it can't be replaced.` };
+  return {
+    action: "replace",
+    message: `Replacing an older vector-memory server (${owner.version ?? "unknown version"}, PID ${pid}). ` +
+      "Copilot sessions still on the old version will be asked to restart.",
+  };
 }

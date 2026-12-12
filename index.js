@@ -159,16 +159,17 @@ function post(path, body, timeoutMs) {
   });
 }
 
-let versionWarned = false;
+const shownNotes = new Set();
 
 /** What answers on our port? A /v2/ping also marks this home active (registering it if new). */
 async function probe() {
   const v2 = await post("/v2/ping", { home: HOME }, 2000);
   const legacy = v2?.status === 404 ? await post("/ping", {}, 2000) : null;
   const verdict = classifyServer({ v2, legacy, user: EXPECTED_USER, version: PKG.version, port: PORT });
-  if (verdict.warning && !versionWarned) {
-    versionWarned = true;
-    process.stderr.write(`[vector-memory] Warning: ${verdict.warning} Consider restarting.\n`);
+  const note = verdict.warning ? `Warning: ${verdict.warning} Consider restarting.` : verdict.note;
+  if (note && !shownNotes.has(note)) {
+    shownNotes.add(note);
+    process.stderr.write(`[vector-memory] ${note}\n`);
   }
   if (verdict.action === "fail") throw new Error(verdict.message);
   return verdict.action;
@@ -232,14 +233,14 @@ const CALL_TIMEOUT_MS = 120_000;
 async function callServer(path, body) {
   const payload = { ...body, home: HOME };
   let res = await post(path, payload, CALL_TIMEOUT_MS);
-  if (!res) {
-    // Server isn't responding or timed out — (re)launch and wait for it
+  // No answer, or a server without /v2 (probe throws if it's one we must not replace):
+  // (re)launch and wait for ours.
+  if (!res || (res.status === 404 && (await probe()) === "launch")) {
     await ensureServer();
     if (!(await waitForServer(300_000))) return { error: WARMUP_MSG };
     res = await post(path, payload, CALL_TIMEOUT_MS);
     if (!res) return { error: WARMUP_MSG };
   }
-  if (res.status === 404) await probe(); // throws the clear reason (e.g. an older server)
   if (res.status !== 200) return { error: res.body?.error ?? `vector-memory server error (HTTP ${res.status}).` };
   return res.body;
 }

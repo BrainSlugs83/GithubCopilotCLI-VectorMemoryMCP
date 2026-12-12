@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { EventEmitter } from "node:events";
 import { filterUnindexed, dedup, postProcessResults, isOurServer, isIndexable, userPort, BASE_PORT, MIN_SCORE, createHandler, memoizeAsync, singleFlight, purgeIncompleteModel, markModelComplete, serverDepsStamp, needsNativeRebuild } from "./lib.js";
 import { createEmbedPool } from "./embed-pool.js";
-import { resolveHome, homeKey, checkHome, Home, HomeRegistry, classifyServer } from "./homes.js";
+import { resolveHome, homeKey, checkHome, Home, HomeRegistry, classifyServer, decideTakeover } from "./homes.js";
 import { join, resolve, sep } from "node:path";
 
 // --- Mock helpers for handler tests ---
@@ -541,6 +541,15 @@ describe("handleRequest - legacy (pre-v2) clients fail clearly", () => {
     assert.equal(res.body.user, "testuser");
     assert.match(res.body.error, /9\.9\.9.*restart/i);
     assert.deepEqual(deps.registry.touched, []);
+  });
+
+  it("a pre-v2 server's own health-check search gets an empty result, so 1.6.0 backs off", async () => {
+    const deps = makeDeps();
+    const res = await call(deps, "/search", { query: "health check", limit: 1 });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body, []);
+    assert.deepEqual(deps.registry.touched, []);
+    assert.deepEqual(deps._opened, []);
   });
 
   for (const url of ["/search", "/reindex"]) {
@@ -1633,18 +1642,31 @@ describe("classifyServer", () => {
     assert.match(result.message, /aubrie.*VECTOR_MEMORY_PORT/);
   });
 
-  it("fails clearly on a pre-v2 vector-memory server, and never launches over it", () => {
-    const legacy = { status: 200, body: { ok: true, user: "mikey", version: "1.6.1" } };
+  it("launches a replacement for this user's pre-v2 vector-memory server", () => {
+    const legacy = { status: 200, body: { ok: true, user: "mikey", version: "1.6.0" } };
     const result = classifyServer({ ...base, v2: { status: 404, body: null }, legacy });
-    assert.equal(result.action, "fail");
-    assert.match(result.message, /older vector-memory server \(1\.6\.1, pre-v2 protocol\).*31999/);
-    assert.match(result.message, /Copilot sessions/);
+    assert.equal(result.action, "launch");
+    assert.match(result.note, /older vector-memory server \(1\.6\.0\).*replacing it/);
   });
 
   it("names an unknown version when the old server didn't report one", () => {
     const legacy = { status: 200, body: { ok: true } };
     const result = classifyServer({ ...base, v2: { status: 404, body: null }, legacy });
-    assert.match(result.message, /unknown version/);
+    assert.equal(result.action, "launch");
+    assert.match(result.note, /unknown version/);
+  });
+
+  it("fails on another user's pre-v2 server", () => {
+    const legacy = { status: 200, body: { ok: true, user: "aubrie", version: "1.6.0" } };
+    const result = classifyServer({ ...base, v2: { status: 404, body: null }, legacy });
+    assert.equal(result.action, "fail");
+    assert.match(result.message, /aubrie.*VECTOR_MEMORY_PORT/);
+  });
+
+  it("fails on a newer-protocol server, telling the user to restart this session", () => {
+    const result = classifyServer({ ...base, v2: v2ok({ protocol: 3, version: "3.0.0" }) });
+    assert.equal(result.action, "fail");
+    assert.match(result.message, /newer vector-memory server \(3\.0\.0\).*Restart this Copilot session/);
   });
 
   it("fails on something that isn't a vector-memory server", () => {
@@ -1682,5 +1704,72 @@ describe("package files", () => {
       }
     }
     assert.deepEqual(missing, []);
+  });
+});
+// --- Server: what to do about whoever holds our port ---
+
+describe("decideTakeover", () => {
+  const base = { user: "mikey", port: 31999, pid: 4242, protocol: 2 };
+
+  it("backs off from a healthy server of our protocol", () => {
+    const owner = { ok: true, protocol: 2, user: "mikey" };
+    assert.deepEqual(decideTakeover({ ...base, owner, health: { ok: true, healthy: true } }), { action: "backoff" });
+  });
+
+  it("backs off from a server of our protocol that is still loading its model", () => {
+    const owner = { ok: true, protocol: 2, user: "mikey" };
+    assert.deepEqual(decideTakeover({ ...base, owner, health: { ok: true, healthy: null } }), { action: "backoff" });
+  });
+
+  it("replaces a server of our protocol whose embedding worker is broken", () => {
+    const owner = { ok: true, protocol: 2, user: "mikey" };
+    for (const health of [{ ok: true, healthy: false }, null]) {
+      const result = decideTakeover({ ...base, owner, health });
+      assert.equal(result.action, "replace");
+      assert.match(result.message, /4242.*broken/);
+    }
+  });
+
+  it("replaces this user's pre-v2 server", () => {
+    const owner = { ok: true, user: "mikey", version: "1.6.0" };
+    const result = decideTakeover({ ...base, owner });
+    assert.equal(result.action, "replace");
+    assert.match(result.message, /older vector-memory server \(1\.6\.0, PID 4242\)/);
+    const unversioned = decideTakeover({ ...base, owner: { ok: true, user: "mikey" } });
+    assert.match(unversioned.message, /unknown version, PID 4242/);
+  });
+
+  it("refuses another user's server, of any protocol", () => {
+    for (const owner of [{ ok: true, user: "aubrie", version: "1.6.0" }, { ok: true, protocol: 2, user: "aubrie" }]) {
+      const result = decideTakeover({ ...base, owner, health: { ok: true, healthy: false } });
+      assert.equal(result.action, "fatal");
+      assert.match(result.message, /aubrie/);
+    }
+  });
+
+  it("refuses a newer-protocol server", () => {
+    const result = decideTakeover({ ...base, owner: { ok: true, protocol: 3, user: "mikey", version: "3.0.0" } });
+    assert.equal(result.action, "fatal");
+    assert.match(result.message, /newer vector-memory server \(3\.0\.0\)/);
+  });
+
+  it("can't replace a server whose PID is unknown", () => {
+    const result = decideTakeover({ ...base, pid: null, owner: { ok: true, user: "mikey", version: "1.6.0" } });
+    assert.equal(result.action, "fatal");
+    assert.match(result.message, /PID/);
+  });
+
+  it("replaces an unresponsive process that looks like ours", () => {
+    const result = decideTakeover({ ...base, owner: null, isOurProcess: true });
+    assert.equal(result.action, "replace");
+    assert.match(result.message, /not responding/);
+  });
+
+  it("refuses a foreign process, naming it", () => {
+    const result = decideTakeover({ ...base, owner: null, isOurProcess: false, processName: "nginx.exe", commandLine: "nginx -g" });
+    assert.equal(result.action, "fatal");
+    assert.match(result.message, /nginx\.exe.*4242[\s\S]*nginx -g/);
+    const bare = decideTakeover({ ...base, pid: null, owner: null, isOurProcess: false });
+    assert.match(bare.message, /unknown.*unknown[\s\S]*no command line/);
   });
 });

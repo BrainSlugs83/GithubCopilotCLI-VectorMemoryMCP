@@ -8,7 +8,7 @@ import { createServer, request as httpReq } from "http";
 import { execSync } from "child_process";
 import { userInfo } from "os";
 import { filterUnindexed, dedup, postProcessResults, isOurServer, isIndexable, DIMS, createHandler, userPort, PROTOCOL } from "./lib.js";
-import { HomeRegistry } from "./homes.js";
+import { HomeRegistry, decideTakeover } from "./homes.js";
 import { createEmbedPool } from "./embed-pool.js";
 
 // One server per OS user, serving every Copilot home that calls it. No code here runs
@@ -256,65 +256,43 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const httpServer = createServer(handleRequest);
 
-try {
-  await tryListen(httpServer);
-} catch (err) {
-  if (err.code !== "EADDRINUSE") throw err;
-
-  // Port conflict — investigate
-  const ownerPid = getPortOwnerPid();
-  const info = ownerPid ? getProcessInfo(ownerPid) : null;
-
-  // Every vector-memory server answers the legacy /ping; v2 ones say protocol 2.
-  const owner = await httpPost("/ping", {}, 3000);
-  if (owner?.ok === true && owner.protocol !== PROTOCOL) {
-    // An older version: never kill it. Its own sessions still depend on it.
-    process.stderr.write(
-      `[vector-memory] FATAL: An older vector-memory server (${owner.version ?? "unknown version"}, pre-v2 protocol) ` +
-      `is running on port ${PORT} (PID: ${ownerPid ?? "unknown"}). Not taking over; close the Copilot sessions ` +
-      "still using the old version.\n"
-    );
-    process.exit(1);
-  }
-  if (owner?.ok === true) {
-    // A v2 server: healthy, or still loading its model (healthy: null), means leave it be.
-    const health = await httpPost("/v2/health", {}, 15000);
-    if (health?.ok === true && health.healthy !== false) process.exit(0);
-    process.stderr.write(
-      `[vector-memory] Existing server (PID: ${ownerPid}) responds but its embedding worker is broken. Taking over.\n`
-    );
-  } else if (isOurServer(info)) {
-    // Process looks like ours but doesn't respond to ping — dead zombie
-    process.stderr.write(
-      `[vector-memory] Existing server (PID: ${ownerPid}) is not responding. Taking over.\n`
-    );
-  } else {
-    // Foreign process — report and bail (no worker was started)
-    const name = info?.Name ?? "unknown";
-    const cmd = info?.CommandLine ?? "(no command line)";
-    process.stderr.write(
-      `[vector-memory] FATAL: Port ${PORT} already in use by ${name} (PID: ${ownerPid ?? "unknown"})\n` +
-      `  Command: ${cmd}\n` +
-      `  Cannot start vector-memory server. Free the port or set VECTOR_MEMORY_PORT.\n`
-    );
-    process.exit(1);
-  }
-  killPid(ownerPid);
-  await sleep(3000);
-
-  // Retry
-  try {
-    const retryServer = createServer(handleRequest);
-    await tryListen(retryServer);
-  } catch (retryErr) {
-    process.stderr.write(
-      `[vector-memory] FATAL: Failed to bind port ${PORT} even after killing PID ${ownerPid}.\n` +
-      `  ${retryErr.message}\n`
-    );
-    process.exit(1);
+// Binding is retried briefly after a takeover: the killed server's port frees up within
+// milliseconds, and a short gap leaves no room for an old session to relaunch its own.
+async function listenWithRetry(attempts) {
+  for (let i = 1; ; i++) {
+    try {
+      await tryListen(httpServer);
+      return true;
+    } catch (err) {
+      if (err.code !== "EADDRINUSE") throw err;
+      if (i >= attempts) return false;
+      await sleep(100);
+      httpServer.close(); // reset before listening again (Node docs' EADDRINUSE retry pattern)
+    }
   }
 }
 
+for (let round = 1; !(await listenWithRetry(round === 1 ? 1 : 50)); round++) {
+  if (round > 3) {
+    process.stderr.write(`[vector-memory] FATAL: Port ${PORT} is still taken after replacing its owner ${round - 1} times.\n`);
+    process.exit(1);
+  }
+  const pid = getPortOwnerPid();
+  const info = pid ? getProcessInfo(pid) : null;
+  const owner = await httpPost("/ping", {}, 3000);
+  const health = owner?.ok === true && owner.protocol === PROTOCOL ? await httpPost("/v2/health", {}, 15000) : null;
+  const decision = decideTakeover({
+    owner, health, pid, port: PORT, user: SERVER_USER, protocol: PROTOCOL,
+    isOurProcess: isOurServer(info), processName: info?.Name, commandLine: info?.CommandLine,
+  });
+  if (decision.action === "backoff") process.exit(0); // a healthy singleton is already serving
+  if (decision.action === "fatal") {
+    process.stderr.write(`[vector-memory] FATAL: ${decision.message}\n`);
+    process.exit(1);
+  }
+  process.stderr.write(`[vector-memory] ${decision.message}\n`);
+  killPid(pid);
+}
 // --- We won the singleton race — now do the heavy init ---
 process.stderr.write(`[vector-memory] ${PKG.version} listening on 127.0.0.1:${PORT} (protocol ${PROTOCOL}).\n`);
 pool.initWorker();

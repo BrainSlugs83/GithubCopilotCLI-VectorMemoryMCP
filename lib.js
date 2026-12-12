@@ -1,5 +1,5 @@
 // Pure functions extracted for testability
-import { checkHome } from "./homes.js";
+import { checkHome, PROTOCOL } from "./homes.js";
 
 export const DIMS = 384;
 export const MIN_SCORE = 0.25;
@@ -67,7 +67,7 @@ export function isIndexable(item) {
   return item.content && item.content.trim().length >= 10;
 }
 
-export const PROTOCOL = 2;
+export { PROTOCOL };
 
 function mismatchMessage(version) {
   return `This vector-memory server is ${version} (protocol ${PROTOCOL}) and needs a matching proxy; ` +
@@ -181,6 +181,10 @@ export function createHandler(deps) {
         // ready" makes them back off. Pre-v2 proxies get the mismatch on their next search.
         const identity = deps.getIdentity();
         send(res, 200, { ...identity, ok: true, ready: false, protocol: PROTOCOL, error: mismatchMessage(identity.version) });
+      } else if (req.url === "/search" && body.query === "health check" && body.limit === 1) {
+        // A 1.6.0 server checks a port's owner with exactly this search and kills it unless
+        // it succeeds. Answer it, so an old server started next to this one backs off.
+        send(res, 200, []);
       } else if (req.url === "/search" || req.url === "/reindex") {
         send(res, 426, { error: mismatchMessage(deps.getIdentity().version) });
       } else {
