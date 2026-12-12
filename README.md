@@ -123,10 +123,10 @@ Copilot will use `vector_search` automatically when it needs to recall past cont
 
 ### Data flow
 
-1. Copilot CLI writes session data to `~/.copilot/session-store.db` (this already exists)
+1. Copilot CLI writes session data to `session-store.db` in its home: `$COPILOT_HOME`, or `~/.copilot` when that isn't set (this already exists)
 2. vector-memory reads from that DB (read-only) and creates embeddings
-3. Embeddings are stored in `~/.copilot/vector-index.db`
-4. Indexing triggers: on startup, on each search (if new content exists), and every 15 minutes
+3. Embeddings are stored next to it, in `vector-index.db` in the same home
+4. Indexing triggers: when a home first becomes active, on each search (if new content exists), and every 15 minutes while the home stays active
 
 All data stays local. Nothing is sent to any external service.
 
@@ -139,7 +139,8 @@ All data stays local. Nothing is sent to any external service.
 | Variable | Default | Description |
 |---|---|---|
 | `VECTOR_MEMORY_PORT` | *(auto)* | HTTP port for the singleton server. A deterministic port is computed from your OS username (FNV-1a hash, range 31337–35432). Only set this if two users collide. |
-| `VECTOR_MEMORY_IDLE_TIMEOUT` | `5` | Minutes of inactivity before the server shuts down. `0` or negative = never shut down. |
+| `VECTOR_MEMORY_IDLE_TIMEOUT` | `5` | Minutes without a call from a Copilot home before that home is released. The server exits once no home is left. `0` or negative = never release or shut down. |
+| `COPILOT_HOME` | `~/.copilot` | Not a vector-memory setting: this is Copilot CLI's own home directory, which the CLI passes on to its MCP servers. vector-memory reads it to find the session store and to keep its index there. |
 
 Set these in the `env` block of your config (only if needed):
 
@@ -164,6 +165,16 @@ On a shared machine, each user's server runs on a unique auto-assigned port. No 
 
 In the rare case of a port hash collision, the server detects it at startup and tells the affected user to set `VECTOR_MEMORY_PORT` manually.
 
+### Multiple Copilot homes
+
+Copilot CLI keeps everything in `$COPILOT_HOME` (default `~/.copilot`), and you can run sessions with different homes under the same user, for example a separate offline setup. vector-memory follows the home each session uses, with no extra config:
+
+- Each home gets its own index (`vector-index.db` inside that home) and searches only that home's sessions.
+- One server per user still serves them all, so the model is loaded once.
+- Each home is released after `VECTOR_MEMORY_IDLE_TIMEOUT` minutes without a call from it. The server exits when the last one goes.
+
+The agent never sees or chooses the home: the STDIO proxy reads `COPILOT_HOME` from its own environment and attaches it to every call.
+
 ---
 
 ## Architecture
@@ -176,8 +187,9 @@ copilot.exe ──STDIO──▶ index.js (proxy) ──HTTP──▶ vector-mem
                                                    Xenova/gte-small (ONNX, 34MB)
 ```
 
-- **index.js** — Thin STDIO MCP proxy. One per copilot instance. Checks if the HTTP server is running, launches it if not, then ferries tool calls over HTTP.
-- **vector-memory-server.js** — Singleton HTTP server. Owns the embedding model (one copy in memory), SQLite vector DB, and background indexing. Port is auto-assigned per user via a deterministic hash of the username.
+- **index.js** — Thin STDIO MCP proxy. One per copilot instance. Resolves its Copilot home (`$COPILOT_HOME` or `~/.copilot`), launches the HTTP server if nothing answers, then ferries tool calls over HTTP with that home attached. Pings every 2 minutes to keep its home active.
+- **vector-memory-server.js** — Singleton HTTP server, one per user. Owns the embedding model (one copy in memory) and serves every Copilot home that calls it: each home has its own SQLite vector DB and background indexing. Port is auto-assigned per user via a deterministic hash of the username.
+- **homes.js** — Home resolution and the per-home lifecycle: each home owns its idle timer, index timer and index lock.
 - **embed-worker.js** — Worker thread that loads the ONNX model and handles embedding inference off the main thread.
 - **lib.js** — Pure logic extracted for testability: filtering, dedup, post-processing, process detection.
 
@@ -185,9 +197,11 @@ copilot.exe ──STDIO──▶ index.js (proxy) ──HTTP──▶ vector-mem
 
 - **Singleton**: Only one server runs regardless of how many copilot instances are open. Saves ~200MB RAM per additional instance.
 - **Race condition hardened**: EADDRINUSE detection with full diagnostics — distinguishes between healthy singleton, zombie process, and foreign port conflict.
-- **No duplicates**: `UNIQUE` constraint + `INSERT OR IGNORE` + `isIndexing` guard prevents duplicate embeddings even under concurrent access.
+- **No duplicates**: `UNIQUE` constraint + `INSERT OR IGNORE` + a per-home index lock prevents duplicate embeddings even under concurrent access.
+- **Every call names its home**: the HTTP API (`/v2/ping`, `/v2/search`, `/v2/reindex`) requires an absolute `home`, and the first call from a home registers it. An index is only ever created in a directory that already has a `session-store.db`.
 - **Lazy init**: ONNX model only loads after winning the singleton race. Losers exit in about 500ms.
-- **Idle shutdown**: Server exits after 5 minutes of inactivity (no requests and no new session content). The proxy re-launches it on next use.
+- **Idle shutdown**: Each home is released after 5 minutes without a call or new session content (never while a request or index run is in progress). The server exits when no home is left. The proxy re-launches it on next use.
+- **Strict versions**: The HTTP API is versioned (protocol 2). A proxy and server on different protocols refuse each other with a clear message instead of guessing, and neither one ever kills the other.
 - **Self-healing**: Detects and deletes corrupt/truncated model files, re-downloads automatically. Retries with backoff for Windows Defender file locks.
 
 ## Development
@@ -196,7 +210,7 @@ copilot.exe ──STDIO──▶ index.js (proxy) ──HTTP──▶ vector-mem
 
 ```bash
 npm run lint     # ESLint on all source files
-npm test         # 44 unit tests with 100% coverage (node:test, zero external deps)
+npm test         # unit tests with 100% coverage (node:test, zero external deps)
 npm run check    # lint + test
 ```
 
@@ -220,7 +234,9 @@ npm test   # coverage is enforced at 100% by default
 | `vector-memory-server.js` | HTTP singleton — owns model, DB, indexing |
 | `embed-worker.js` | Worker thread for ONNX embedding inference |
 | `lib.js` | Pure logic: filtering, dedup, scoring, handler factory |
-| `test.js` | 44 unit tests with DI mocks, 100% coverage enforced |
+| `homes.js` | Copilot home resolution, per-home lifecycle, proxy server-detection |
+| `test.js` | Unit tests with DI mocks, 100% coverage enforced |
+| `test-integration.js` | End-to-end tests: real proxies and server on a test port, temp homes |
 | `eslint.config.js` | Lint config |
 
 ### Manual server management
@@ -229,16 +245,19 @@ npm test   # coverage is enforced at 100% by default
 # Start server directly (normally done by the proxy)
 node vector-memory-server.js
 
-# Check if running (port varies per user — see startup log)
-curl -X POST http://127.0.0.1:<PORT>/ping -d "{}"
-
-# Search directly
-curl -X POST http://127.0.0.1:<PORT>/search \
+# Check if running (port varies per user — see startup log); this also marks the home active
+curl -X POST http://127.0.0.1:<PORT>/v2/ping \
   -H "Content-Type: application/json" \
-  -d '{"query":"what did I work on yesterday","limit":5}'
+  -d '{"home":"/home/you/.copilot"}'
 
-# Kill server (find PID first)
-cat ~/.copilot/vector-memory.pid
+# Search one home directly
+curl -X POST http://127.0.0.1:<PORT>/v2/search \
+  -H "Content-Type: application/json" \
+  -d '{"home":"/home/you/.copilot","query":"what did I work on yesterday","limit":5}'
+
+# Kill server: find the PID listening on <PORT>
+netstat -ano | findstr :<PORT>   # Windows
+lsof -i :<PORT>                  # macOS/Linux
 ```
 
 ---
@@ -255,7 +274,7 @@ This can take **2–5 minutes** depending on your connection speed and whether n
 
 ### Searches time out or say the server is still starting
 
-The background server writes its output to `~/.copilot/vector-memory-server.log` (or `$VECTOR_MEMORY_DATA_DIR/vector-memory-server.log`). Check it first. The server repairs these known causes on its own:
+The background server writes its output to `vector-memory-server.log` in the Copilot home of the session that launched it (`$COPILOT_HOME`, or `~/.copilot`). Messages about one home (indexing errors, the home being released) go to that home's own `vector-memory-server.log`. Check it first. The server repairs these known causes on its own:
 
 - **Node was upgraded:** native dependencies built for the old Node ABI fail to load. The proxy records the Node ABI next to the installed server deps and rebuilds them when it changes.
 - **Interrupted model download:** a model that never finished downloading (no `.complete` marker) is deleted and downloaded again on the next start.
@@ -283,7 +302,7 @@ Two usernames hashed to the same port (rare). One user needs to set a manual ove
 
 ### Port occupied by another service
 
-**Error:** `Vector memory server failed to start — port XXXXX may be in use by another service`
+**Error:** `Port XXXXX is in use by something that isn't a vector-memory server.`
 
 Something else is listening on your auto-assigned port. Pick a different port using the `VECTOR_MEMORY_PORT` env var as above.
 
@@ -298,34 +317,24 @@ lsof -i :31337
 
 ### Version mismatch
 
-**Warning:** `server version X ≠ proxy version Y`
+**Error:** `An older vector-memory server (1.6.x, pre-v2 protocol) is running on port N`
+**Error:** `This vector-memory server is X (protocol 2) and needs a matching proxy ... Restart this Copilot session.`
 
-An older server is still running from before an update. Kill it and let the proxy spawn a fresh one:
+Copilot sessions started before an update still run the old version, and old and new versions refuse to work with each other. Restart the Copilot sessions that were open before the update. The old server exits on its own a few minutes after its last session closes, and the next session starts the new one.
 
-```bash
-# Find and kill the server
-cat ~/.copilot/vector-memory.pid   # get the PID
-kill <PID>                          # or Stop-Process -Id <PID> on Windows
-```
-
-The next copilot launch will start the updated server automatically.
+**Warning:** `server version X differs from proxy version Y`: both speak the same protocol, so it keeps working. Restart old sessions when convenient.
 
 ### Session store not found
 
 **Error:** `Session store not found`
 
-The file `~/.copilot/session-store.db` doesn't exist yet. This is normal on a fresh Copilot CLI install — it creates the file after your first conversation. Use Copilot for a bit, then try again.
+The file `session-store.db` doesn't exist yet in your Copilot home (`$COPILOT_HOME`, or `~/.copilot`). This is normal on a fresh Copilot CLI install — it creates the file after your first conversation. Use Copilot for a bit, then try again.
 
 ### Embedding model corrupt
 
 **Symptom:** Server starts but search returns no results or errors.
 
-The ONNX model file may be corrupt (e.g., interrupted download). The server self-heals on restart — kill the server and let it re-launch:
-
-```bash
-cat ~/.copilot/vector-memory.pid
-kill <PID>
-```
+The ONNX model file may be corrupt (e.g., interrupted download). The server self-heals on restart — kill the server (find its PID as shown under [Manual server management](#manual-server-management)) and let it re-launch.
 
 If it persists, clear the model cache:
 

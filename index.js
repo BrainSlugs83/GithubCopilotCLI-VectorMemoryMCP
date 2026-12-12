@@ -6,20 +6,21 @@ import { join, dirname } from "path";
 import { homedir } from "os";
 import { fileURLToPath } from "url";
 import { spawn } from "child_process";
-import { existsSync, readFileSync, mkdirSync, writeFileSync, copyFileSync, openSync, closeSync, statSync } from "fs";
+import { existsSync, readFileSync, mkdirSync, writeFileSync, openSync, closeSync, statSync } from "fs";
 import { request } from "http";
 import { userInfo } from "os";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const COPILOT_DIR = process.env.VECTOR_MEMORY_DATA_DIR || join(homedir(), ".copilot");
+// This session's Copilot home. The agent never names it; every server call carries it.
+const HOME = resolveHome(process.env, homedir());
 const EXPECTED_USER = userInfo().username;
 const PKG = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf-8"));
 
 import { userPort, singleFlight, serverDepsStamp, needsNativeRebuild } from "./lib.js";
+import { resolveHome, classifyServer } from "./homes.js";
 const PORT = parseInt(process.env.VECTOR_MEMORY_PORT || String(userPort(EXPECTED_USER)), 10);
 const SERVER_URL = `http://127.0.0.1:${PORT}`;
-const PID_FILE = join(COPILOT_DIR, "vector-memory.pid");
-const SERVER_LOG = join(COPILOT_DIR, "vector-memory-server.log");
+const SERVER_LOG = join(HOME, "vector-memory-server.log");
 const SERVER_LOG_MAX_BYTES = 1_000_000;
 
 // --- Server dependency management ---
@@ -29,7 +30,7 @@ const SERVER_LOG_MAX_BYTES = 1_000_000;
 
 const SERVER_DEPS_DIR = join(__dirname, ".server");
 const SERVER_DEPS_JSON = join(__dirname, "server-deps.json");
-const SERVER_FILES = ["vector-memory-server.js", "embed-worker.js", "embed-pool.js", "lib.js"];
+const SERVER_FILES = ["vector-memory-server.js", "embed-worker.js", "embed-pool.js", "lib.js", "homes.js"];
 const SERVER_DEPS_STAMP_FILE = join(SERVER_DEPS_DIR, ".version");
 const NODE_ABI = process.versions.modules;
 
@@ -49,6 +50,17 @@ function serverDepsInstalled() {
 function getServerDir() {
   if (existsSync(join(__dirname, "node_modules", "better-sqlite3"))) return __dirname;
   return SERVER_DEPS_DIR;
+}
+
+/** Copies changed server files into .server/, so a launch never runs stale server code. */
+function syncServerFiles() {
+  for (const file of SERVER_FILES) {
+    const source = readFileSync(join(__dirname, file));
+    const target = join(SERVER_DEPS_DIR, file);
+    let current = null;
+    try { current = readFileSync(target); } catch { /* not copied yet */ }
+    if (!current || !current.equals(source)) writeFileSync(target, source);
+  }
 }
 
 let _installPromise = null;
@@ -71,9 +83,7 @@ function installServerDeps() {
       };
       writeFileSync(join(SERVER_DEPS_DIR, "package.json"), JSON.stringify(pkg, null, 2));
 
-      for (const file of SERVER_FILES) {
-        copyFileSync(join(__dirname, file), join(SERVER_DEPS_DIR, file));
-      }
+      syncServerFiles();
 
       // After a Node upgrade, `npm install` keeps native binaries built for the old ABI
       // (better-sqlite3 then fails to load and the server dies), so rebuild them too.
@@ -124,54 +134,44 @@ async function ensureServerDeps() {
   return await installServerDeps();
 }
 
-// --- Check if server is running ---
+// --- Talking to the server ---
 
-function ping() {
+/** POST to the server; resolves { status, body } or null when nothing answers in time. */
+function post(path, body, timeoutMs) {
   return new Promise((resolve) => {
-    const req = request(`${SERVER_URL}/ping`, { method: "POST", timeout: 2000 }, (res) => {
+    const data = JSON.stringify(body);
+    const req = request(`${SERVER_URL}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) },
+      timeout: timeoutMs,
+    }, (res) => {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => {
-        try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString()));
-        } catch {
-          resolve(null);
-        }
+        let parsed = null;
+        try { parsed = JSON.parse(Buffer.concat(chunks).toString()); } catch { /* empty or non-JSON body */ }
+        resolve({ status: res.statusCode, body: parsed });
       });
     });
     req.on("error", () => resolve(null));
     req.on("timeout", () => { req.destroy(); resolve(null); });
-    req.end(JSON.stringify({}));
+    req.end(data);
   });
 }
 
-function validateServer(pingResult) {
-  if (!pingResult || !pingResult.ok) return null;
+let versionWarned = false;
 
-  if (pingResult.user && pingResult.user !== EXPECTED_USER) {
-    throw new Error(
-      `Port ${PORT} is owned by user "${pingResult.user}" (expected "${EXPECTED_USER}"). ` +
-      `Fix: set VECTOR_MEMORY_PORT to a unique port in ~/.copilot/mcp-config.json — ` +
-      `see https://github.com/BrainSlugs83/GithubCopilotCLI-VectorMemoryMCP#port-owned-by-another-user`
-    );
+/** What answers on our port? A /v2/ping also marks this home active (registering it if new). */
+async function probe() {
+  const v2 = await post("/v2/ping", { home: HOME }, 2000);
+  const legacy = v2?.status === 404 ? await post("/ping", {}, 2000) : null;
+  const verdict = classifyServer({ v2, legacy, user: EXPECTED_USER, version: PKG.version, port: PORT });
+  if (verdict.warning && !versionWarned) {
+    versionWarned = true;
+    process.stderr.write(`[vector-memory] Warning: ${verdict.warning} Consider restarting.\n`);
   }
-
-  if (pingResult.version && pingResult.version !== PKG.version) {
-    process.stderr.write(
-      `[vector-memory] Warning: server version ${pingResult.version} ≠ proxy version ${PKG.version}. Consider restarting.\n`
-    );
-  }
-
-  return true;
-}
-
-function isProcessAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+  if (verdict.action === "fail") throw new Error(verdict.message);
+  return verdict.action;
 }
 
 // Concurrent callers (startup, keepalive, a tool call's retry) share one launch. Without this,
@@ -180,29 +180,7 @@ function isProcessAlive(pid) {
 const ensureServer = singleFlight(launchServerIfNeeded);
 
 async function launchServerIfNeeded() {
-  // Check if already running
-  const existing = await ping();
-  if (existing) {
-    validateServer(existing);
-    return;
-  }
-
-  // Check stale pidfile — if process is alive but not responding, give it a moment
-  if (existsSync(PID_FILE)) {
-    const pid = parseInt(readFileSync(PID_FILE, "utf-8").trim());
-    if (!isNaN(pid) && isProcessAlive(pid)) {
-      // Process exists but not responding — it may still be starting up
-      for (let i = 0; i < 10; i++) {
-        await new Promise((r) => setTimeout(r, 1000));
-        const result = await ping();
-        if (result) {
-          validateServer(result);
-          return;
-        }
-      }
-      // Still alive but not responding — fall through to launch a new one
-    }
-  }
+  if ((await probe()) === "use") return; // throws for anything we must not launch over
 
   // Ensure server deps are installed (no-op in dev mode; installs in npx mode)
   const depsReady = await ensureServerDeps();
@@ -210,11 +188,12 @@ async function launchServerIfNeeded() {
 
   // Launch server detached from the correct directory
   const serverDir = getServerDir();
+  if (serverDir === SERVER_DEPS_DIR) syncServerFiles();
   const serverPath = join(serverDir, "vector-memory-server.js");
-  // The server is detached, so its stderr is the only record of why it died: keep it.
+  // The server is detached, so its stderr is the only record of why it died: keep it,
+  // in the home of the session that launched it.
   let logFd = "ignore";
   try {
-    mkdirSync(COPILOT_DIR, { recursive: true });
     let mode = "a";
     try { if (statSync(SERVER_LOG).size > SERVER_LOG_MAX_BYTES) mode = "w"; } catch { /* no log yet */ }
     logFd = openSync(SERVER_LOG, mode);
@@ -229,45 +208,15 @@ async function launchServerIfNeeded() {
   child.unref();
 }
 
-// Wait for the server to become responsive, with a configurable timeout.
-// Returns true if ready, false if timed out.
+// Wait for the server to answer for this home. Returns true if ready, false if timed out;
+// throws if something we must not use answers instead.
 async function waitForServer(maxWaitMs = 300_000) {
   const deadline = Date.now() + maxWaitMs;
   while (Date.now() < deadline) {
-    const result = await ping();
-    if (result) {
-      validateServer(result);
-      return true;
-    }
+    if ((await probe()) === "use") return true;
     await new Promise((r) => setTimeout(r, 1000));
   }
   return false;
-}
-
-// --- HTTP client helper ---
-
-function callServer(path, body) {
-  return new Promise((resolve, reject) => {
-    const data = JSON.stringify(body);
-    const req = request(`${SERVER_URL}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) },
-      timeout: 120000,
-    }, (res) => {
-      const chunks = [];
-      res.on("data", (c) => chunks.push(c));
-      res.on("end", () => {
-        try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString()));
-        } catch (e) {
-          reject(e);
-        }
-      });
-    });
-    req.on("error", reject);
-    req.on("timeout", () => { req.destroy(); reject(new Error("Request timeout")); });
-    req.end(data);
-  });
 }
 
 // Auto-relaunch wrapper: if the server isn't reachable, launch it and wait patiently.
@@ -277,42 +226,37 @@ const WARMUP_MSG =
   "and downloads a ~34 MB ML model — this is a one-time cost). Try again in a minute or two. " +
   `If this keeps happening, the server's log is at ${SERVER_LOG}.`;
 
-async function callServerWithRetry(path, body) {
-  try {
-    return await callServer(path, body);
-  } catch (err) {
-    const msg = err.message || "";
-    if (msg.includes("ECONNREFUSED") || msg.includes("ECONNRESET") || msg.includes("timeout")) {
-      // Server isn't responding or timed out — (re)launch and wait for it
-      await ensureServer();
-      const ready = await waitForServer(300_000); // 5 minutes for first-run model download
-      if (!ready) {
-        return { error: WARMUP_MSG };
-      }
-      return await callServer(path, body);
-    }
-    throw err;
+const CALL_TIMEOUT_MS = 120_000;
+
+/** Calls a /v2 route for this home; resolves the route's result or { error }. */
+async function callServer(path, body) {
+  const payload = { ...body, home: HOME };
+  let res = await post(path, payload, CALL_TIMEOUT_MS);
+  if (!res) {
+    // Server isn't responding or timed out — (re)launch and wait for it
+    await ensureServer();
+    if (!(await waitForServer(300_000))) return { error: WARMUP_MSG };
+    res = await post(path, payload, CALL_TIMEOUT_MS);
+    if (!res) return { error: WARMUP_MSG };
   }
+  if (res.status === 404) await probe(); // throws the clear reason (e.g. an older server)
+  if (res.status !== 200) return { error: res.body?.error ?? `vector-memory server error (HTTP ${res.status}).` };
+  return res.body;
 }
 
-// --- Keepalive: ping server every 2 minutes to prevent idle shutdown ---
+// --- Keepalive: every 2 minutes, mark this home active (and relaunch a dead server) ---
 const KEEPALIVE_MS = 2 * 60_000;
 const keepaliveTimer = setInterval(async () => {
   try {
-    const result = await ping();
-    if (!result) {
-      // Server died — relaunch it (non-blocking)
-      await ensureServer();
-    }
+    if ((await probe()) === "launch") await ensureServer();
   } catch {}
 }, KEEPALIVE_MS);
 keepaliveTimer.unref(); // Don't block process exit for keepalive
 
 // --- Start: launch server in background, connect MCP transport immediately ---
 // Don't block here — the server may need minutes on first run to download the ML model.
-// Tools will wait for the server when called.
-ensureServer().catch(() => {});  // fire-and-forget; tools handle readiness
-
+// Once it answers, the first /v2/ping registers this home, which starts its first index.
+ensureServer().then(() => waitForServer()).catch(() => {}); // fire-and-forget; tools handle readiness
 const warmStart = serverDepsInstalled();
 
 const instructionLines = [
@@ -336,8 +280,8 @@ const instructionLines = [
   "- Use `vector_reindex` only if results seem stale — auto-indexing handles most cases.",
   "",
   "### Architecture (for troubleshooting):",
-  "- Singleton HTTP server (per-user-alias port, one ONNX model in memory shared across all copilot instances)",
-  "- Thin STDIO proxy per copilot instance auto-launches the server if needed",
+  "- Singleton HTTP server per OS user (one ONNX model in memory), serving every Copilot home",
+  "- Thin STDIO proxy per copilot instance auto-launches the server and scopes every call to this session's home ($COPILOT_HOME or ~/.copilot)",
 ];
 
 if (warmStart) {
@@ -376,7 +320,7 @@ server.tool(
   },
   async ({ query, limit }) => {
     try {
-      const results = await callServerWithRetry("/search", { query, limit });
+      const results = await callServer("/v2/search", { query, limit });
 
       if (results.error) {
         return { content: [{ type: "text", text: `Error: ${results.error}` }] };
@@ -406,7 +350,7 @@ server.tool(
   {},
   async () => {
     try {
-      const result = await callServerWithRetry("/reindex", {});
+      const result = await callServer("/v2/reindex", {});
       if (result.error) {
         return { content: [{ type: "text", text: `Error: ${result.error}` }] };
       }

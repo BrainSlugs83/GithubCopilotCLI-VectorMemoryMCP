@@ -2,33 +2,35 @@ import Database from "better-sqlite3";
 import * as sqliteVec from "sqlite-vec";
 import { Worker } from "worker_threads";
 import { join, dirname } from "path";
-import { homedir } from "os";
-import { existsSync, writeFileSync, unlinkSync, readFileSync } from "fs";
+import { existsSync, readFileSync, appendFileSync } from "fs";
 import { fileURLToPath } from "url";
 import { createServer, request as httpReq } from "http";
 import { execSync } from "child_process";
 import { userInfo } from "os";
-import { filterUnindexed, dedup, postProcessResults, isOurServer, isIndexable, DIMS, createHandler, userPort } from "./lib.js";
+import { filterUnindexed, dedup, postProcessResults, isOurServer, isIndexable, DIMS, createHandler, userPort, PROTOCOL } from "./lib.js";
+import { HomeRegistry } from "./homes.js";
 import { createEmbedPool } from "./embed-pool.js";
+
+// One server per OS user, serving every Copilot home that calls it. No code here runs
+// without a home: each request names one, and a home's lifecycle lives in homes.js.
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf-8"));
 const SERVER_USER = userInfo().username;
-const COPILOT_DIR = process.env.VECTOR_MEMORY_DATA_DIR || join(homedir(), ".copilot");
-const SESSION_STORE_PATH = join(COPILOT_DIR, "session-store.db");
-const VECTOR_INDEX_PATH = join(COPILOT_DIR, "vector-index.db");
 const INDEX_INTERVAL_MS = 15 * 60 * 1000;
-// Idle timeout: minutes. 0 or negative = disabled. Default 5 min.
+// Idle timeout per home: minutes. 0 or negative = disabled. Default 5 min.
 const IDLE_TIMEOUT_MINUTES = parseFloat(process.env.VECTOR_MEMORY_IDLE_TIMEOUT || "5");
 const IDLE_TIMEOUT_MS = IDLE_TIMEOUT_MINUTES > 0 ? IDLE_TIMEOUT_MINUTES * 60_000 : 0;
-const IDLE_CHECK_MS = 60_000; // check every 60s
-
-let isIndexing = false;
+const SERVER_LOG_NAME = "vector-memory-server.log";
 
 const pool = createEmbedPool(() => new Worker(join(__dirname, "embed-worker.js")));
 
-function openVectorDb() {
-  const db = new Database(VECTOR_INDEX_PATH);
+const sessionStorePath = (dir) => join(dir, "session-store.db");
+
+/** Opens a home's vector index, creating it only in a real Copilot home (one with a session store). */
+function openVectorDb(dir) {
+  if (!existsSync(sessionStorePath(dir))) throw new Error(`No Copilot session store in ${dir}`);
+  const db = new Database(join(dir, "vector-index.db"));
   sqliteVec.load(db);
   db.pragma("journal_mode = WAL");
   db.pragma("busy_timeout = 5000");
@@ -55,11 +57,11 @@ function openVectorDb() {
   return db;
 }
 
-function openSessionStore() {
-  if (!existsSync(SESSION_STORE_PATH)) return null;
-  return new Database(SESSION_STORE_PATH, { readonly: true });
+function openSessionStore(dir) {
+  const path = sessionStorePath(dir);
+  if (!existsSync(path)) return null;
+  return new Database(path, { readonly: true });
 }
-
 function runMaintenance(db) {
   try {
     db.pragma("wal_checkpoint(TRUNCATE)");
@@ -95,30 +97,6 @@ async function indexContent(vecDb, items) {
   return count;
 }
 
-async function backgroundIndex() {
-  if (isIndexing) return;
-  isIndexing = true;
-  try {
-    const sessionDb = openSessionStore();
-    if (!sessionDb) return;
-    const vecDb = openVectorDb();
-    try {
-      const unindexed = getUnindexedContent(vecDb, sessionDb);
-      sessionDb.close();
-      if (unindexed.length > 0) {
-        await indexContent(vecDb, unindexed);
-        lastActivity = Date.now(); // new content = someone's using copilot
-      }
-    } finally {
-      vecDb.close();
-    }
-  } catch {
-    // Silently handle errors in background indexing
-  } finally {
-    isIndexing = false;
-  }
-}
-
 async function search(vecDb, query, limit = 10) {
   const queryEmbedding = await pool.embed(query);
 
@@ -136,32 +114,78 @@ async function search(vecDb, query, limit = 10) {
   return postProcessResults(unique, limit);
 }
 
-// --- Startup (heavy init deferred until after singleton check) ---
+// --- Per-home work, driven by HomeRegistry ---
 
-// --- HTTP Server (singleton, per-user-alias port via userPort()) ---
+/** Indexes a home's new session rows; returns how many were added. */
+async function indexHome(home) {
+  const sessionDb = openSessionStore(home.dir);
+  if (!sessionDb) return 0;
+  try {
+    const vecDb = openVectorDb(home.dir);
+    try {
+      const unindexed = getUnindexedContent(vecDb, sessionDb);
+      return unindexed.length > 0 ? await indexContent(vecDb, unindexed) : 0;
+    } finally {
+      vecDb.close();
+    }
+  } finally {
+    sessionDb.close();
+  }
+}
+
+function maintainHome(home) {
+  if (!existsSync(sessionStorePath(home.dir))) return;
+  const vecDb = openVectorDb(home.dir);
+  try {
+    runMaintenance(vecDb);
+  } finally {
+    vecDb.close();
+  }
+}
+
+/** Home-scoped messages go to that home's own log. */
+function logHome(home, message) {
+  try {
+    appendFileSync(join(home.dir, SERVER_LOG_NAME), `${new Date().toISOString()} [vector-memory] ${message}\n`);
+  } catch { /* logging is best-effort */ }
+}
+
+async function healthCheck() {
+  try {
+    await pool.embed("health check");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const registry = new HomeRegistry({
+  idleTimeoutMs: IDLE_TIMEOUT_MS,
+  indexIntervalMs: INDEX_INTERVAL_MS,
+  maintainHome,
+  indexHome,
+  log: logHome,
+  onEmpty: () => {
+    process.stderr.write(`[vector-memory] No Copilot home active for ${IDLE_TIMEOUT_MINUTES} min; shutting down.\n`);
+    cleanup();
+  },
+});
+
+// --- HTTP Server (singleton, per-user port via userPort()) ---
 
 const PORT = parseInt(process.env.VECTOR_MEMORY_PORT || String(userPort(SERVER_USER)), 10);
 
 const handleRequest = createHandler({
+  registry,
   openVectorDb,
   openSessionStore,
   getUnindexedContent,
   indexContent,
   search,
   runMaintenance,
-  getIsIndexing: () => isIndexing,
-  setIsIndexing: (v) => { isIndexing = v; },
+  healthCheck,
   getIdentity: () => ({ user: SERVER_USER, version: PKG.version, ready: pool.isReady() }),
 });
-
-let lastActivity = Date.now();
-
-// Wrap handler to track activity on every request
-function trackedHandler(req, res) {
-  lastActivity = Date.now();
-  return handleRequest(req, res);
-}
-
 // --- Port conflict resolution ---
 
 function getPortOwnerPid() {
@@ -190,12 +214,6 @@ function getProcessInfo(pid) {
 
 
 
-// More reliable than process name: check if the server speaks our protocol.
-// Returns the ping payload (truthy) if it does, otherwise null.
-async function ourProtocolPing() {
-  const result = await httpPost("/ping", {}, 3000);
-  return result?.ok === true ? result : null;
-}
 
 function httpPost(path, body, timeoutMs = 10000) {
   return new Promise((resolve) => {
@@ -236,13 +254,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // --- Startup ---
 
-const httpServer = createServer(trackedHandler);
+const httpServer = createServer(handleRequest);
 
 try {
   await tryListen(httpServer);
-  // We're the singleton
-  const pidFile = join(COPILOT_DIR, "vector-memory.pid");
-  writeFileSync(pidFile, process.pid.toString());
 } catch (err) {
   if (err.code !== "EADDRINUSE") throw err;
 
@@ -250,21 +265,23 @@ try {
   const ownerPid = getPortOwnerPid();
   const info = ownerPid ? getProcessInfo(ownerPid) : null;
 
-  // First check: does whatever's on the port speak our protocol?
-  const owner = await ourProtocolPing();
-  if (owner) {
-    // Still loading its model (first run downloads ~34 MB): it's warming up, not a zombie.
-    // Killing it here would interrupt the download and break the next start.
-    if (owner.ready === false) process.exit(0);
-    // It's a vector-memory server — deep health check with actual search
-    const searchResult = await httpPost("/search", { query: "health check", limit: 1 }, 15000);
-    if (Array.isArray(searchResult) || (searchResult && searchResult.error == null)) {
-      // Singleton is alive and functional — no worker was started, just exit
-      process.exit(0);
-    }
-    // Responds to ping but search is broken/hung — zombie
+  // Every vector-memory server answers the legacy /ping; v2 ones say protocol 2.
+  const owner = await httpPost("/ping", {}, 3000);
+  if (owner?.ok === true && owner.protocol !== PROTOCOL) {
+    // An older version: never kill it. Its own sessions still depend on it.
     process.stderr.write(
-      `[vector-memory] Existing server (PID: ${ownerPid}) responds to ping but search is unresponsive. Taking over.\n`
+      `[vector-memory] FATAL: An older vector-memory server (${owner.version ?? "unknown version"}, pre-v2 protocol) ` +
+      `is running on port ${PORT} (PID: ${ownerPid ?? "unknown"}). Not taking over; close the Copilot sessions ` +
+      "still using the old version.\n"
+    );
+    process.exit(1);
+  }
+  if (owner?.ok === true) {
+    // A v2 server: healthy, or still loading its model (healthy: null), means leave it be.
+    const health = await httpPost("/v2/health", {}, 15000);
+    if (health?.ok === true && health.healthy !== false) process.exit(0);
+    process.stderr.write(
+      `[vector-memory] Existing server (PID: ${ownerPid}) responds but its embedding worker is broken. Taking over.\n`
     );
   } else if (isOurServer(info)) {
     // Process looks like ours but doesn't respond to ping — dead zombie
@@ -278,7 +295,7 @@ try {
     process.stderr.write(
       `[vector-memory] FATAL: Port ${PORT} already in use by ${name} (PID: ${ownerPid ?? "unknown"})\n` +
       `  Command: ${cmd}\n` +
-      `  Cannot start vector-memory server. Free the port or change PORT.\n`
+      `  Cannot start vector-memory server. Free the port or set VECTOR_MEMORY_PORT.\n`
     );
     process.exit(1);
   }
@@ -287,11 +304,8 @@ try {
 
   // Retry
   try {
-    const retryServer = createServer(trackedHandler);
+    const retryServer = createServer(handleRequest);
     await tryListen(retryServer);
-    const pidFile = join(COPILOT_DIR, "vector-memory.pid");
-    writeFileSync(pidFile, process.pid.toString());
-    retryServer.on("error", (e) => { throw e; });
   } catch (retryErr) {
     process.stderr.write(
       `[vector-memory] FATAL: Failed to bind port ${PORT} even after killing PID ${ownerPid}.\n` +
@@ -302,33 +316,13 @@ try {
 }
 
 // --- We won the singleton race — now do the heavy init ---
+process.stderr.write(`[vector-memory] ${PKG.version} listening on 127.0.0.1:${PORT} (protocol ${PROTOCOL}).\n`);
 pool.initWorker();
-
-{
-  const vecDb = openVectorDb();
-  runMaintenance(vecDb);
-  vecDb.close();
-}
-backgroundIndex();
-setInterval(backgroundIndex, INDEX_INTERVAL_MS);
-
-// --- Idle shutdown ---
-if (IDLE_TIMEOUT_MS > 0) {
-  setInterval(() => {
-    const idle = Date.now() - lastActivity;
-    if (idle >= IDLE_TIMEOUT_MS) {
-      process.stderr.write(`[vector-memory] Idle for ${Math.round(idle / 1000)}s — shutting down.\n`);
-      cleanup();
-    }
-  }, IDLE_CHECK_MS);
-}
+registry.startGrace(); // homes register themselves on their first request
 
 // Cleanup on exit
 function cleanup() {
-  try {
-    const pidFile = join(COPILOT_DIR, "vector-memory.pid");
-    if (existsSync(pidFile)) unlinkSync(pidFile);
-  } catch {}
+  registry.disposeAll();
   pool.shutdown();
   process.exit(0);
 }

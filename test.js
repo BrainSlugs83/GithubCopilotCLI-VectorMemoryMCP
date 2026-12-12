@@ -4,6 +4,8 @@ import { Readable } from "node:stream";
 import { EventEmitter } from "node:events";
 import { filterUnindexed, dedup, postProcessResults, isOurServer, isIndexable, userPort, BASE_PORT, MIN_SCORE, createHandler, memoizeAsync, singleFlight, purgeIncompleteModel, markModelComplete, serverDepsStamp, needsNativeRebuild } from "./lib.js";
 import { createEmbedPool } from "./embed-pool.js";
+import { resolveHome, homeKey, checkHome, Home, HomeRegistry, classifyServer } from "./homes.js";
+import { join, resolve, sep } from "node:path";
 
 // --- Mock helpers for handler tests ---
 
@@ -27,29 +29,61 @@ function mockRes() {
   return res;
 }
 
+const HOME_A = resolve("/homes/a");
+const HOME_B = resolve("/homes/b");
+
+/** Registry stand-in: records touches and hands out real (unstarted) Home objects. */
+function fakeRegistry() {
+  const homes = new Map();
+  const touched = [];
+  return {
+    touched,
+    homes,
+    touch(dir) {
+      touched.push(dir);
+      if (!homes.has(dir)) homes.set(dir, new Home(dir, dir, { idleTimeoutMs: 0 }));
+      return homes.get(dir);
+    },
+  };
+}
+
 function makeDeps(overrides = {}) {
-  let _isIndexing = false;
+  const opened = [];
   const closedDbs = [];
   return {
-    openVectorDb: () => ({
-      close() { closedDbs.push("vec"); },
-      exec() {},
-      prepare: () => ({ all: () => [] }),
-    }),
-    openSessionStore: () => ({
-      close() { closedDbs.push("session"); },
-      prepare: () => ({ all: () => [] }),
-    }),
+    registry: fakeRegistry(),
+    openVectorDb: (dir) => {
+      opened.push(["vec", dir]);
+      return {
+        close() { closedDbs.push("vec"); },
+        exec() {},
+        prepare: () => ({ all: () => [] }),
+      };
+    },
+    openSessionStore: (dir) => {
+      opened.push(["session", dir]);
+      return {
+        close() { closedDbs.push("session"); },
+        prepare: () => ({ all: () => [] }),
+      };
+    },
     getUnindexedContent: () => [],
     indexContent: async () => 0,
     search: async (_db, _q, _l) => [{ score: "0.5000", session_id: "s1", source_type: "turn", snippet: "test" }],
     runMaintenance: () => {},
-    getIsIndexing: () => _isIndexing,
-    setIsIndexing: (v) => { _isIndexing = v; },
+    healthCheck: async () => true,
+    getIdentity: () => ({ user: "testuser", version: "9.9.9", ready: true }),
+    _opened: opened,
     _closedDbs: closedDbs,
-    _setIsIndexing: (v) => { _isIndexing = v; },
     ...overrides,
   };
+}
+
+/** Holds a home's index lock until the returned release() is called. */
+function holdLock(home) {
+  let release;
+  const held = home.withIndexLock(() => new Promise((r) => { release = r; }));
+  return () => { release(); return held; };
 }
 
 describe("userPort", () => {
@@ -266,189 +300,260 @@ describe("isIndexable", () => {
 
 // --- Handler tests (DI) ---
 
-describe("handleRequest - /ping", () => {
-  it("returns { ok: true }", async () => {
-    const handler = createHandler(makeDeps());
-    const res = mockRes();
-    await handler(mockReq("POST", "/ping"), res);
-    assert.equal(res.statusCode, 200);
-    assert.deepEqual(res.body, { ok: true });
-  });
-
-  it("includes identity when getIdentity is provided", async () => {
-    const deps = makeDeps({
-      getIdentity: () => ({ user: "testuser", version: "1.0.0" }),
-    });
-    const handler = createHandler(deps);
-    const res = mockRes();
-    await handler(mockReq("POST", "/ping"), res);
-    assert.equal(res.statusCode, 200);
-    assert.equal(res.body.ok, true);
-    assert.equal(res.body.user, "testuser");
-    assert.equal(res.body.version, "1.0.0");
-  });
-});
+async function call(deps, url, body, method = "POST") {
+  const res = mockRes();
+  await createHandler(deps)(mockReq(method, url, body), res);
+  return res;
+}
 
 describe("handleRequest - routing", () => {
   it("returns 404 for GET requests", async () => {
-    const handler = createHandler(makeDeps());
-    const res = mockRes();
-    await handler(mockReq("GET", "/ping"), res);
-    assert.equal(res.statusCode, 404);
+    assert.equal((await call(makeDeps(), "/v2/ping", { home: HOME_A }, "GET")).statusCode, 404);
   });
 
   it("returns 404 for unknown POST paths", async () => {
-    const handler = createHandler(makeDeps());
+    assert.equal((await call(makeDeps(), "/v2/unknown", { home: HOME_A })).statusCode, 404);
+  });
+
+  it("returns 400 for a body that isn't JSON", async () => {
+    const stream = Readable.from([Buffer.from("{nope")]);
+    stream.method = "POST";
+    stream.url = "/v2/ping";
     const res = mockRes();
-    await handler(mockReq("POST", "/unknown"), res);
-    assert.equal(res.statusCode, 404);
+    await createHandler(makeDeps())(stream, res);
+    assert.equal(res.statusCode, 400);
+    assert.match(res.body.error, /JSON/);
   });
 });
 
-describe("handleRequest - /search", () => {
-  it("returns search results", async () => {
-    const deps = makeDeps();
-    const handler = createHandler(deps);
-    const res = mockRes();
-    await handler(mockReq("POST", "/search", { query: "test", limit: 5 }), res);
+describe("handleRequest - home is required on v2 routes", () => {
+  for (const url of ["/v2/ping", "/v2/search", "/v2/reindex"]) {
+    it(`${url} rejects a missing home with 400 and touches nothing`, async () => {
+      const deps = makeDeps();
+      const res = await call(deps, url, { query: "q" });
+      assert.equal(res.statusCode, 400);
+      assert.match(res.body.error, /home/i);
+      assert.deepEqual(deps.registry.touched, []);
+      assert.deepEqual(deps._opened, []);
+    });
+
+    it(`${url} rejects a relative home with 400`, async () => {
+      const deps = makeDeps();
+      const res = await call(deps, url, { home: "relative/home", query: "q" });
+      assert.equal(res.statusCode, 400);
+      assert.match(res.body.error, /absolute/);
+      assert.deepEqual(deps.registry.touched, []);
+    });
+
+    it(`${url} touches its home before doing anything else`, async () => {
+      const deps = makeDeps();
+      await call(deps, url, { home: HOME_A, query: "q" });
+      assert.deepEqual(deps.registry.touched, [HOME_A]);
+    });
+  }
+});
+
+describe("handleRequest - /v2/ping", () => {
+  it("returns ok, protocol 2 and the server identity", async () => {
+    const res = await call(makeDeps(), "/v2/ping", { home: HOME_A });
     assert.equal(res.statusCode, 200);
-    assert.ok(Array.isArray(res.body));
+    assert.deepEqual(res.body, { ok: true, protocol: 2, user: "testuser", version: "9.9.9", ready: true });
+  });
+});
+
+describe("handleRequest - /v2/search", () => {
+  it("returns search results", async () => {
+    const res = await call(makeDeps(), "/v2/search", { home: HOME_A, query: "test", limit: 5 });
+    assert.equal(res.statusCode, 200);
     assert.equal(res.body[0].score, "0.5000");
   });
 
   it("defaults limit to 10", async () => {
     let capturedLimit;
-    const deps = makeDeps({
-      search: async (_db, _q, limit) => { capturedLimit = limit; return []; },
-    });
-    const handler = createHandler(deps);
-    await handler(mockReq("POST", "/search", { query: "test" }), mockRes());
+    const deps = makeDeps({ search: async (_db, _q, limit) => { capturedLimit = limit; return []; } });
+    await call(deps, "/v2/search", { home: HOME_A, query: "test" });
     assert.equal(capturedLimit, 10);
   });
 
-  it("skips inline indexing when isIndexing is true", async () => {
-    let indexCalled = false;
-    const deps = makeDeps({
-      indexContent: async () => { indexCalled = true; return 1; },
-      getUnindexedContent: () => [{ content: "something here!" }],
-    });
-    deps._setIsIndexing(true);
-    const handler = createHandler(deps);
-    await handler(mockReq("POST", "/search", { query: "test" }), mockRes());
-    assert.ok(!indexCalled, "indexContent should not be called when isIndexing is true");
+  it("opens only the requested home's databases", async () => {
+    const deps = makeDeps();
+    await call(deps, "/v2/search", { home: HOME_B, query: "test" });
+    assert.deepEqual(deps._opened, [["session", HOME_B], ["vec", HOME_B]]);
   });
 
-  it("does inline indexing when isIndexing is false and there is unindexed content", async () => {
+  it("returns no results and creates no index when the home has no session store", async () => {
+    const deps = makeDeps({ openSessionStore: () => null });
+    const res = await call(deps, "/v2/search", { home: HOME_A, query: "test" });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body, []);
+    assert.deepEqual(deps._opened, []);
+  });
+
+  it("indexes new rows before searching", async () => {
+    let indexed = null;
+    const deps = makeDeps({
+      getUnindexedContent: () => [{ content: "something here!" }],
+      indexContent: async (_db, items) => { indexed = items; return 1; },
+    });
+    await call(deps, "/v2/search", { home: HOME_A, query: "test" });
+    assert.deepEqual(indexed, [{ content: "something here!" }]);
+  });
+
+  it("holds the home for the whole request, so it can't expire mid-search", async () => {
+    let busyDuringSearch;
+    const deps = makeDeps({ search: async () => { busyDuringSearch = deps.registry.homes.get(HOME_A).busy; return []; } });
+    await call(deps, "/v2/search", { home: HOME_A, query: "test" });
+    assert.equal(busyDuringSearch, true);
+    assert.equal(deps.registry.homes.get(HOME_A).busy, false);
+  });
+  it("skips inline indexing while that home's lock is held, and still searches", async () => {
     let indexCalled = false;
     const deps = makeDeps({
       indexContent: async () => { indexCalled = true; return 1; },
       getUnindexedContent: () => [{ content: "something here!" }],
     });
-    const handler = createHandler(deps);
-    await handler(mockReq("POST", "/search", { query: "test" }), mockRes());
+    const release = holdLock(deps.registry.touch(HOME_A));
+    const res = await call(deps, "/v2/search", { home: HOME_A, query: "test" });
+    await release();
+    assert.ok(!indexCalled);
+    assert.equal(res.body[0].score, "0.5000");
+  });
+
+  it("another home's lock does not block indexing", async () => {
+    let indexCalled = false;
+    const deps = makeDeps({
+      indexContent: async () => { indexCalled = true; return 1; },
+      getUnindexedContent: () => [{ content: "something here!" }],
+    });
+    const release = holdLock(deps.registry.touch(HOME_B));
+    await call(deps, "/v2/search", { home: HOME_A, query: "test" });
+    await release();
     assert.ok(indexCalled);
   });
 
-  it("resets isIndexing after inline indexing completes", async () => {
-    const deps = makeDeps({
-      getUnindexedContent: () => [{ content: "something here!" }],
-      indexContent: async () => 1,
-    });
-    const handler = createHandler(deps);
-    await handler(mockReq("POST", "/search", { query: "test" }), mockRes());
-    assert.equal(deps.getIsIndexing(), false);
-  });
-
-  it("resets isIndexing even if indexContent throws", async () => {
+  it("releases the lock and closes both databases when indexing throws", async () => {
     const deps = makeDeps({
       getUnindexedContent: () => [{ content: "something here!" }],
       indexContent: async () => { throw new Error("boom"); },
     });
-    const handler = createHandler(deps);
-    const res = mockRes();
-    await handler(mockReq("POST", "/search", { query: "test" }), res);
-    assert.equal(deps.getIsIndexing(), false);
+    const res = await call(deps, "/v2/search", { home: HOME_A, query: "test" });
     assert.equal(res.statusCode, 500);
+    assert.equal(deps.registry.homes.get(HOME_A).indexing, false);
+    assert.deepEqual(deps._closedDbs.sort(), ["session", "vec"]);
   });
 
-  it("closes vecDb even on error", async () => {
-    const deps = makeDeps({
-      search: async () => { throw new Error("search failed"); },
-    });
-    const handler = createHandler(deps);
-    await handler(mockReq("POST", "/search", { query: "test" }), mockRes());
-    assert.ok(deps._closedDbs.includes("vec"));
+  it("closes both databases when the search throws", async () => {
+    const deps = makeDeps({ search: async () => { throw new Error("search failed"); } });
+    const res = await call(deps, "/v2/search", { home: HOME_A, query: "test" });
+    assert.equal(res.statusCode, 500);
+    assert.deepEqual(deps._closedDbs.sort(), ["session", "vec"]);
   });
 
-  it("skips indexing when sessionStore is null", async () => {
-    let indexCalled = false;
-    const deps = makeDeps({
-      openSessionStore: () => null,
-      indexContent: async () => { indexCalled = true; return 1; },
-    });
-    const handler = createHandler(deps);
-    const res = mockRes();
-    await handler(mockReq("POST", "/search", { query: "test" }), res);
-    assert.equal(res.statusCode, 200);
-    assert.ok(!indexCalled, "indexContent should not be called when sessionStore is null");
+  it("closes the session store when the index can't be opened", async () => {
+    const deps = makeDeps({ openVectorDb: () => { throw new Error("locked"); } });
+    const res = await call(deps, "/v2/search", { home: HOME_A, query: "test" });
+    assert.equal(res.statusCode, 500);
+    assert.deepEqual(deps._closedDbs, ["session"]);
   });
 });
 
-describe("handleRequest - /reindex", () => {
-  it("rejects when isIndexing is true", async () => {
-    const deps = makeDeps();
-    deps._setIsIndexing(true);
-    const handler = createHandler(deps);
-    const res = mockRes();
-    await handler(mockReq("POST", "/reindex"), res);
-    assert.equal(res.statusCode, 200);
-    assert.equal(res.body.error, "Indexing already in progress. Try again shortly.");
-  });
-
-  it("returns count on success", async () => {
+describe("handleRequest - /v2/reindex", () => {
+  it("returns the count and runs maintenance", async () => {
+    let maintained = false;
     const deps = makeDeps({
       openSessionStore: () => ({
         close() {},
         prepare: () => ({ all: () => [{ content: "x", session_id: "s", source_type: "t", source_id: "1" }] }),
       }),
       indexContent: async () => 42,
+      runMaintenance: () => { maintained = true; },
     });
-    const handler = createHandler(deps);
-    const res = mockRes();
-    await handler(mockReq("POST", "/reindex"), res);
+    const res = await call(deps, "/v2/reindex", { home: HOME_A });
     assert.equal(res.body.count, 42);
+    assert.ok(maintained);
   });
 
-  it("returns error when session store not found", async () => {
-    const deps = makeDeps({ openSessionStore: () => null });
-    const handler = createHandler(deps);
-    const res = mockRes();
-    await handler(mockReq("POST", "/reindex"), res);
-    assert.equal(res.body.error, "Session store not found.");
-  });
-
-  it("resets isIndexing after reindex completes", async () => {
+  it("rejects while that home is already indexing", async () => {
     const deps = makeDeps();
-    const handler = createHandler(deps);
-    await handler(mockReq("POST", "/reindex"), mockRes());
-    assert.equal(deps.getIsIndexing(), false);
+    const release = holdLock(deps.registry.touch(HOME_A));
+    const res = await call(deps, "/v2/reindex", { home: HOME_A });
+    await release();
+    assert.equal(res.body.error, "Indexing already in progress. Try again shortly.");
   });
 
-  it("resets isIndexing even on error", async () => {
+  it("returns an error and creates no index when the session store is missing", async () => {
+    const deps = makeDeps({ openSessionStore: () => null });
+    const res = await call(deps, "/v2/reindex", { home: HOME_A });
+    assert.equal(res.body.error, "Session store not found.");
+    assert.deepEqual(deps._opened, []);
+  });
+
+  it("opens only the requested home's databases", async () => {
+    const deps = makeDeps();
+    await call(deps, "/v2/reindex", { home: HOME_B });
+    assert.deepEqual(deps._opened, [["session", HOME_B], ["vec", HOME_B]]);
+  });
+
+  it("releases the lock and closes both databases on error", async () => {
     const deps = makeDeps({
-      openVectorDb: () => ({
-        close() {},
-        exec() { throw new Error("db exploded"); },
-      }),
+      openVectorDb: () => ({ close() { deps._closedDbs.push("vec"); }, exec() { throw new Error("db exploded"); } }),
     });
-    const handler = createHandler(deps);
-    const res = mockRes();
-    await handler(mockReq("POST", "/reindex"), res);
-    assert.equal(deps.getIsIndexing(), false);
+    const res = await call(deps, "/v2/reindex", { home: HOME_A });
     assert.equal(res.statusCode, 500);
+    assert.equal(deps.registry.homes.get(HOME_A).indexing, false);
+    assert.deepEqual(deps._closedDbs.sort(), ["session", "vec"]);
   });
 });
 
+describe("handleRequest - /v2/health (server-to-server, no home)", () => {
+  it("reports protocol, identity and a passing health check", async () => {
+    const deps = makeDeps();
+    const res = await call(deps, "/v2/health", {});
+    assert.deepEqual(res.body, { ok: true, protocol: 2, user: "testuser", version: "9.9.9", ready: true, healthy: true });
+    assert.deepEqual(deps.registry.touched, []);
+  });
+
+  it("reports a failing health check", async () => {
+    const res = await call(makeDeps({ healthCheck: async () => false }), "/v2/health", {});
+    assert.equal(res.body.healthy, false);
+  });
+
+  it("skips the health check while the model is still loading", async () => {
+    let checked = false;
+    const deps = makeDeps({
+      getIdentity: () => ({ user: "u", version: "v", ready: false }),
+      healthCheck: async () => { checked = true; return true; },
+    });
+    const res = await call(deps, "/v2/health", {});
+    assert.equal(res.body.healthy, null);
+    assert.ok(!checked);
+  });
+});
+
+describe("handleRequest - legacy (pre-v2) clients fail clearly", () => {
+  it("/ping answers ok but not ready, so an old server backs off instead of killing this one", async () => {
+    const deps = makeDeps();
+    const res = await call(deps, "/ping", {});
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.ready, false);
+    assert.equal(res.body.protocol, 2);
+    assert.equal(res.body.user, "testuser");
+    assert.match(res.body.error, /9\.9\.9.*restart/i);
+    assert.deepEqual(deps.registry.touched, []);
+  });
+
+  for (const url of ["/search", "/reindex"]) {
+    it(`${url} returns 426 with a version-mismatch message and touches nothing`, async () => {
+      const deps = makeDeps();
+      const res = await call(deps, url, { query: "q" });
+      assert.equal(res.statusCode, 426);
+      assert.match(res.body.error, /9\.9\.9.*restart/i);
+      assert.deepEqual(deps.registry.touched, []);
+      assert.deepEqual(deps._opened, []);
+    });
+  }
+});
 // --- MockWorker for embed pool tests ---
 
 class MockWorker extends EventEmitter {
@@ -1068,5 +1173,494 @@ describe("serverDepsStamp / needsNativeRebuild", () => {
 
   it("rebuilds a legacy stamp that never recorded an ABI", () => {
     assert.equal(needsNativeRebuild("1.6.0", "147"), true);
+  });
+});
+// --- Copilot home resolution ---
+
+describe("resolveHome", () => {
+  it("uses COPILOT_HOME when set", () => {
+    const dir = resolve("/coco/.copilot-coco");
+    assert.equal(resolveHome({ COPILOT_HOME: dir }, "/users/mikey"), dir);
+  });
+
+  it("falls back to ~/.copilot when COPILOT_HOME is unset", () => {
+    assert.equal(resolveHome({}, resolve("/users/mikey")), join(resolve("/users/mikey"), ".copilot"));
+  });
+
+  it("treats an empty or blank COPILOT_HOME as unset", () => {
+    const fallback = join(resolve("/users/mikey"), ".copilot");
+    assert.equal(resolveHome({ COPILOT_HOME: "" }, resolve("/users/mikey")), fallback);
+    assert.equal(resolveHome({ COPILOT_HOME: "   " }, resolve("/users/mikey")), fallback);
+  });
+
+  it("ignores the removed VECTOR_MEMORY_DATA_DIR", () => {
+    const env = { VECTOR_MEMORY_DATA_DIR: resolve("/somewhere/else") };
+    assert.equal(resolveHome(env, resolve("/users/mikey")), join(resolve("/users/mikey"), ".copilot"));
+  });
+
+  it("returns an absolute path for a relative COPILOT_HOME", () => {
+    assert.equal(resolveHome({ COPILOT_HOME: "rel-home" }, "/users/mikey"), resolve("rel-home"));
+  });
+});
+
+describe("homeKey", () => {
+  const noRealpath = () => { throw new Error("ENOENT"); };
+
+  it("uses the real path, so junctions and links map to one key", () => {
+    const key = homeKey("/a/link", { platform: "linux", realpath: () => "/a/target" });
+    assert.equal(key, "/a/target");
+  });
+
+  it("falls back to the resolved path when the directory doesn't exist", () => {
+    assert.equal(homeKey("/a/b/../c", { platform: "linux", realpath: noRealpath }), resolve("/a/c"));
+  });
+
+  it("strips trailing separators", () => {
+    const real = `${resolve("/a/home")}${sep}${sep}`;
+    assert.equal(homeKey("x", { platform: "linux", realpath: () => real }), resolve("/a/home"));
+  });
+
+  it("keeps the separator of a root directory", () => {
+    const root = resolve("/");
+    assert.equal(homeKey(root, { platform: "linux", realpath: () => root }), root);
+  });
+
+  it("case-folds on Windows", () => {
+    assert.equal(homeKey("x", { platform: "win32", realpath: () => "C:\\Users\\Mikey\\.Copilot" }), "c:\\users\\mikey\\.copilot");
+  });
+
+  it("keeps case on other platforms", () => {
+    assert.equal(homeKey("x", { platform: "linux", realpath: () => "/Home/Mikey" }), "/Home/Mikey");
+  });
+
+  it("defaults to the current platform and the real filesystem", () => {
+    const here = resolve(".");
+    const expected = process.platform === "win32" ? homeKey(here, { platform: "win32" }) : here;
+    assert.equal(homeKey(here), expected);
+  });
+});
+
+describe("checkHome", () => {
+  it("accepts an absolute path", () => {
+    assert.equal(checkHome(resolve("/coco/.copilot")), null);
+  });
+
+  it("rejects a missing home", () => {
+    assert.match(checkHome(undefined), /home/i);
+  });
+
+  it("rejects a non-string or empty home", () => {
+    assert.match(checkHome(42), /home/i);
+    assert.match(checkHome(""), /home/i);
+  });
+
+  it("rejects a relative home", () => {
+    assert.match(checkHome("relative/dir"), /absolute/i);
+  });
+});
+// --- Per-home lifecycle (fake timers, injected collaborators) ---
+
+function fakeTimers() {
+  let now = 0;
+  let seq = 0;
+  const timers = new Map();
+  const add = (fn, ms, repeat) => { const id = ++seq; timers.set(id, { fn, at: now + ms, ms, repeat }); return id; };
+  return {
+    setTimeout: (fn, ms) => add(fn, ms, false),
+    clearTimeout: (id) => { timers.delete(id); },
+    setInterval: (fn, ms) => add(fn, ms, true),
+    clearInterval: (id) => { timers.delete(id); },
+    // Like a real event loop, settles pending promises after each timer callback.
+    async advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        let next = null;
+        for (const entry of timers) if (entry[1].at <= end && (!next || entry[1].at < next[1].at)) next = entry;
+        if (!next) break;
+        const [id, t] = next;
+        now = t.at;
+        if (t.repeat) t.at += t.ms; else timers.delete(id);
+        t.fn();
+        await flush();
+      }
+      now = end;
+    },
+    get pending() { return timers.size; },
+  };
+}
+
+const flush = () => new Promise((r) => setImmediate(r));
+
+function makeRegistry(overrides = {}) {
+  const calls = { maintain: [], index: [], empty: 0, log: [] };
+  const timers = fakeTimers();
+  const registry = new HomeRegistry({
+    idleTimeoutMs: 100,
+    indexIntervalMs: 60,
+    timers,
+    keyOf: (dir) => dir.toLowerCase(),
+    maintainHome: (home) => { calls.maintain.push(home.dir); },
+    indexHome: async (home) => { calls.index.push(home.dir); return 0; },
+    onEmpty: () => { calls.empty++; },
+    log: (home, message) => { calls.log.push([home.dir, message]); },
+    ...overrides,
+  });
+  return { registry, timers, calls };
+}
+
+describe("HomeRegistry.touch", async () => {
+  it("creates a home on first touch: maintenance, then an immediate index", async () => {
+    const { registry, calls } = makeRegistry();
+    const home = registry.touch("/a/home");
+    await flush();
+    assert.equal(home.dir, "/a/home");
+    assert.equal(registry.size, 1);
+    assert.deepEqual(calls.maintain, ["/a/home"]);
+    assert.deepEqual(calls.index, ["/a/home"]);
+  });
+
+  it("returns the same home for later touches and different spellings of it", async () => {
+    const { registry, calls } = makeRegistry();
+    const first = registry.touch("/a/home");
+    assert.equal(registry.touch("/A/HOME"), first);
+    await flush();
+    assert.equal(registry.size, 1);
+    assert.equal(calls.maintain.length, 1);
+    assert.equal(calls.index.length, 1);
+  });
+
+  it("keeps separate homes apart", async () => {
+    const { registry } = makeRegistry();
+    assert.notEqual(registry.touch("/a/home"), registry.touch("/b/home"));
+    assert.equal(registry.size, 2);
+  });
+
+  it("logs a maintenance failure and still indexes", async () => {
+    const { registry, calls } = makeRegistry({ maintainHome: () => { throw new Error("locked"); } });
+    registry.touch("/a/home");
+    await flush();
+    assert.deepEqual(calls.index, ["/a/home"]);
+    assert.match(calls.log[0][1], /maintenance failed: locked/);
+  });
+});
+
+describe("Home background indexing", async () => {
+  it("indexes on its own interval", async () => {
+    const { registry, timers, calls } = makeRegistry();
+    registry.touch("/a/home");
+    await flush();
+    await timers.advance(60);
+    await flush();
+    assert.deepEqual(calls.index, ["/a/home", "/a/home"]);
+  });
+
+  it("logs indexing failures instead of throwing", async () => {
+    const { registry, calls } = makeRegistry({ indexHome: async () => { throw new Error("disk full"); } });
+    registry.touch("/a/home");
+    await flush();
+    assert.match(calls.log[0][1], /indexing failed: disk full/);
+  });
+
+  it("new rows from the indexer count as activity", async () => {
+    let rows = 0;
+    const { registry, timers } = makeRegistry({ indexHome: async () => rows });
+    registry.touch("/a/home");
+    await flush();
+    rows = 5;
+    await timers.advance(60); // the interval index finds rows and re-arms the idle timer to t=160
+    await flush();
+    rows = 0;
+    await timers.advance(60); // t=120: past the original 100 ms timeout
+    assert.equal(registry.size, 1);
+    await timers.advance(40); // t=160
+    assert.equal(registry.size, 0);
+  });
+
+  it("skips a background run while the home's index lock is held", async () => {
+    const { registry, timers, calls } = makeRegistry();
+    const home = registry.touch("/a/home");
+    await flush();
+    let release;
+    const held = home.withIndexLock(() => new Promise((r) => { release = r; }));
+    await timers.advance(60);
+    await flush();
+    assert.equal(calls.index.length, 1);
+    release();
+    await held;
+  });
+});
+
+describe("Home.withIndexLock", async () => {
+  it("runs the function and reports it ran", async () => {
+    const { registry } = makeRegistry();
+    const home = registry.touch("/a/home");
+    await flush(); // let the initial index release the lock
+    assert.deepEqual(await home.withIndexLock(async () => 7), { ran: true, value: 7 });
+    assert.equal(home.indexing, false);
+  });
+
+  it("refuses a second holder while the first runs", async () => {
+    const { registry } = makeRegistry();
+    const home = registry.touch("/a/home");
+    await flush();
+    let release;
+    const first = home.withIndexLock(() => new Promise((r) => { release = r; }));
+    assert.equal(home.indexing, true);
+    assert.deepEqual(await home.withIndexLock(async () => 1), { ran: false });
+    release();
+    await first;
+    assert.equal(home.indexing, false);
+  });
+
+  it("releases the lock when the function throws", async () => {
+    const { registry } = makeRegistry();
+    const home = registry.touch("/a/home");
+    await flush();
+    await assert.rejects(home.withIndexLock(async () => { throw new Error("boom"); }), /boom/);
+    assert.equal(home.indexing, false);
+  });
+
+  it("locks each home separately", async () => {
+    const { registry } = makeRegistry();
+    const a = registry.touch("/a/home");
+    const b = registry.touch("/b/home");
+    await flush();
+    let release;
+    const held = a.withIndexLock(() => new Promise((r) => { release = r; }));
+    assert.deepEqual(await b.withIndexLock(async () => "b"), { ran: true, value: "b" });
+    release();
+    await held;
+  });
+});
+
+describe("Home idle expiry", async () => {
+  it("expires a home after the idle timeout with no touch", async () => {
+    const { registry, timers, calls } = makeRegistry();
+    registry.touch("/a/home");
+    await flush();
+    await timers.advance(99);
+    assert.equal(registry.size, 1);
+    await timers.advance(1);
+    assert.equal(registry.size, 0);
+    assert.ok(calls.log.some(([dir, m]) => dir === "/a/home" && /idle/.test(m)));
+  });
+
+  it("a touch re-arms only that home's idle timer", async () => {
+    const { registry, timers } = makeRegistry();
+    registry.touch("/a/home");
+    await timers.advance(50);
+    registry.touch("/b/home");
+    await timers.advance(40);
+    registry.touch("/b/home");
+    await timers.advance(10); // a: 100 ms since its touch; b: 10 ms
+    assert.equal(registry.size, 1);
+    await timers.advance(89);
+    assert.equal(registry.size, 1);
+    await timers.advance(1);
+    assert.equal(registry.size, 0);
+  });
+
+  it("an expired home stops indexing and holds no timers", async () => {
+    const { registry, timers, calls } = makeRegistry();
+    registry.touch("/a/home");
+    await flush();
+    await timers.advance(100);
+    const indexed = calls.index.length;
+    await timers.advance(1000);
+    await flush();
+    assert.equal(calls.index.length, indexed);
+    assert.equal(timers.pending, 0);
+  });
+
+  it("a touch after expiry creates a fresh home", async () => {
+    const { registry, timers, calls } = makeRegistry();
+    const old = registry.touch("/a/home");
+    await timers.advance(100);
+    const fresh = registry.touch("/a/home");
+    await flush();
+    assert.notEqual(fresh, old);
+    assert.equal(calls.maintain.length, 2);
+  });
+
+  it("an index finishing after disposal does not revive the home", async () => {
+    let finish;
+    const { registry, timers } = makeRegistry({ indexHome: () => new Promise((r) => { finish = r; }) });
+    registry.touch("/a/home");
+    registry.disposeAll();
+    finish(10);
+    await flush();
+    assert.equal(registry.size, 0);
+    assert.equal(timers.pending, 0);
+  });
+
+  it("does not expire while a request holds the home, and re-arms when it lets go", async () => {
+    const { registry, timers } = makeRegistry();
+    const home = registry.touch("/a/home");
+    await flush();
+    let release;
+    const held = home.hold(() => new Promise((r) => { release = r; }));
+    assert.equal(home.busy, true);
+    await timers.advance(500);
+    assert.equal(registry.size, 1);
+    release("done");
+    assert.equal(await held, "done");
+    assert.equal(home.busy, false);
+    await timers.advance(99);
+    assert.equal(registry.size, 1);
+    await timers.advance(1);
+    assert.equal(registry.size, 0);
+  });
+
+  it("does not expire while its index runs (a long first-run index)", async () => {
+    let finish;
+    const { registry, timers, calls } = makeRegistry({ indexIntervalMs: 10_000, indexHome: () => new Promise((r) => { finish = r; }) });
+    registry.touch("/a/home");
+    await timers.advance(500);
+    assert.equal(registry.size, 1);
+    assert.equal(calls.empty, 0);
+    finish(0);
+    await flush();
+    await timers.advance(100);
+    assert.equal(registry.size, 0);
+    assert.equal(calls.empty, 1);
+  });
+
+  it("releases its hold when the held function throws", async () => {
+    const { registry } = makeRegistry();
+    const home = registry.touch("/a/home");
+    await flush();
+    await assert.rejects(home.hold(async () => { throw new Error("boom"); }), /boom/);
+    assert.equal(home.busy, false);
+  });
+
+  it("never expires homes when the timeout is 0 or less", async () => {
+    const { registry, timers, calls } = makeRegistry({ idleTimeoutMs: 0 });
+    registry.touch("/a/home");
+    await timers.advance(1_000_000);
+    assert.equal(registry.size, 1);
+    assert.equal(calls.empty, 0);
+  });
+});
+
+describe("HomeRegistry shutdown decisions", async () => {
+  it("calls onEmpty when the last home expires, not before", async () => {
+    const { registry, timers, calls } = makeRegistry();
+    registry.touch("/a/home");
+    await timers.advance(50);
+    registry.touch("/b/home");
+    await timers.advance(50);
+    assert.equal(calls.empty, 0);
+    await timers.advance(50);
+    assert.equal(calls.empty, 1);
+  });
+
+  it("startup grace: calls onEmpty if no home arrives within the timeout", async () => {
+    const { registry, timers, calls } = makeRegistry();
+    registry.startGrace();
+    await timers.advance(100);
+    assert.equal(calls.empty, 1);
+  });
+
+  it("startup grace is cancelled by the first home", async () => {
+    const { registry, timers, calls } = makeRegistry();
+    registry.startGrace();
+    await timers.advance(50);
+    registry.touch("/a/home");
+    await timers.advance(60);
+    assert.equal(calls.empty, 0);
+    await timers.advance(40);
+    assert.equal(calls.empty, 1);
+  });
+
+  it("startup grace does nothing when the timeout is 0 or less", async () => {
+    const { registry, timers, calls } = makeRegistry({ idleTimeoutMs: -1 });
+    registry.startGrace();
+    await timers.advance(1_000_000);
+    assert.equal(calls.empty, 0);
+    assert.equal(timers.pending, 0);
+  });
+
+  it("disposeAll stops every home and the grace timer without calling onEmpty", async () => {
+    const { registry, timers, calls } = makeRegistry();
+    registry.startGrace();
+    registry.touch("/a/home");
+    registry.touch("/b/home");
+    registry.disposeAll();
+    assert.equal(registry.size, 0);
+    assert.equal(timers.pending, 0);
+    assert.equal(calls.empty, 0);
+  });
+
+  it("defaults to real timers, homeKey and a silent log", async () => {
+    const registry = new HomeRegistry({
+      idleTimeoutMs: 60_000,
+      indexIntervalMs: 60_000,
+      maintainHome: () => { throw new Error("x"); },
+      indexHome: async () => 0,
+      onEmpty: () => {},
+    });
+    registry.startGrace();
+    const home = registry.touch(resolve("."));
+    assert.equal(home.key, homeKey(resolve(".")));
+    await flush();
+    registry.disposeAll();
+    assert.equal(registry.size, 0);
+  });
+});
+// --- Proxy: what is answering on our port? ---
+
+describe("classifyServer", () => {
+  const base = { user: "mikey", version: "2.0.0", port: 31999 };
+  const v2ok = (body = {}) => ({ status: 200, body: { ok: true, protocol: 2, user: "mikey", version: "2.0.0", ...body } });
+
+  it("launches when nothing answers", () => {
+    assert.deepEqual(classifyServer({ ...base, v2: null }), { action: "launch" });
+  });
+
+  it("uses a matching v2 server", () => {
+    assert.deepEqual(classifyServer({ ...base, v2: v2ok() }), { action: "use" });
+  });
+
+  it("uses a v2 server of another version, with a warning", () => {
+    const result = classifyServer({ ...base, v2: v2ok({ version: "2.0.3" }) });
+    assert.equal(result.action, "use");
+    assert.match(result.warning, /2\.0\.3.*2\.0\.0/);
+  });
+
+  it("fails on a v2 server owned by another user", () => {
+    const result = classifyServer({ ...base, v2: v2ok({ user: "aubrie" }) });
+    assert.equal(result.action, "fail");
+    assert.match(result.message, /aubrie.*VECTOR_MEMORY_PORT/);
+  });
+
+  it("fails clearly on a pre-v2 vector-memory server, and never launches over it", () => {
+    const legacy = { status: 200, body: { ok: true, user: "mikey", version: "1.6.1" } };
+    const result = classifyServer({ ...base, v2: { status: 404, body: null }, legacy });
+    assert.equal(result.action, "fail");
+    assert.match(result.message, /older vector-memory server \(1\.6\.1, pre-v2 protocol\).*31999/);
+    assert.match(result.message, /Copilot sessions/);
+  });
+
+  it("names an unknown version when the old server didn't report one", () => {
+    const legacy = { status: 200, body: { ok: true } };
+    const result = classifyServer({ ...base, v2: { status: 404, body: null }, legacy });
+    assert.match(result.message, /unknown version/);
+  });
+
+  it("fails on something that isn't a vector-memory server", () => {
+    for (const legacy of [null, { status: 404, body: null }]) {
+      const result = classifyServer({ ...base, v2: { status: 404, body: null }, legacy });
+      assert.equal(result.action, "fail");
+      assert.match(result.message, /isn't a vector-memory server.*VECTOR_MEMORY_PORT/);
+    }
+    const odd = classifyServer({ ...base, v2: { status: 200, body: { hello: "world" } } });
+    assert.match(odd.message, /isn't a vector-memory server/);
+  });
+
+  it("passes on a server-side error message", () => {
+    const result = classifyServer({ ...base, v2: { status: 400, body: { error: "Missing home" } } });
+    assert.deepEqual(result, { action: "fail", message: "Missing home" });
+    const bare = classifyServer({ ...base, v2: { status: 500, body: null } });
+    assert.match(bare.message, /HTTP 500/);
   });
 });

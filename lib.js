@@ -1,4 +1,5 @@
 // Pure functions extracted for testability
+import { checkHome } from "./homes.js";
 
 export const DIMS = 384;
 export const MIN_SCORE = 0.25;
@@ -66,19 +67,84 @@ export function isIndexable(item) {
   return item.content && item.content.trim().length >= 10;
 }
 
+export const PROTOCOL = 2;
+
+function mismatchMessage(version) {
+  return `This vector-memory server is ${version} (protocol ${PROTOCOL}) and needs a matching proxy; ` +
+    "this Copilot session is running an older one. Restart this Copilot session.";
+}
+
+function send(res, status, body) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
 /**
- * Create an HTTP request handler with injected dependencies.
+ * Create the HTTP request handler. Every /v2 route except the server-to-server /v2/health
+ * names its Copilot home; the home is touched (created if new) before anything runs.
  * @param {object} deps
- * @param {() => object} deps.openVectorDb
- * @param {() => object|null} deps.openSessionStore
+ * @param {{ touch: (dir: string) => import("./homes.js").Home }} deps.registry
+ * @param {(dir: string) => object} deps.openVectorDb
+ * @param {(dir: string) => object|null} deps.openSessionStore  null when the home has no session store
  * @param {(vecDb, sessionDb) => Array} deps.getUnindexedContent
  * @param {(vecDb, items) => Promise<number>} deps.indexContent
  * @param {(vecDb, query, limit) => Promise<Array>} deps.search
  * @param {(db) => void} deps.runMaintenance
- * @param {() => boolean} deps.getIsIndexing
- * @param {(v: boolean) => void} deps.setIsIndexing
+ * @param {() => Promise<boolean>} deps.healthCheck
+ * @param {() => { user: string, version: string, ready: boolean }} deps.getIdentity
  */
 export function createHandler(deps) {
+  async function search(dir, home, body) {
+    const sessionDb = deps.openSessionStore(dir);
+    if (!sessionDb) return []; // no session store: nothing to search, and no index gets created
+    try {
+      const vecDb = deps.openVectorDb(dir);
+      try {
+        await home.withIndexLock(async () => {
+          const unindexed = deps.getUnindexedContent(vecDb, sessionDb);
+          if (unindexed.length > 0) await deps.indexContent(vecDb, unindexed);
+        });
+        return await deps.search(vecDb, body.query, body.limit || 10);
+      } finally {
+        vecDb.close();
+      }
+    } finally {
+      sessionDb.close();
+    }
+  }
+
+  async function reindex(dir, home) {
+    const { ran, value } = await home.withIndexLock(async () => {
+      const sessionDb = deps.openSessionStore(dir);
+      if (!sessionDb) return { error: "Session store not found." };
+      try {
+        const vecDb = deps.openVectorDb(dir);
+        try {
+          vecDb.exec("DELETE FROM indexed_items");
+          vecDb.exec("DROP TABLE IF EXISTS vec_items");
+          vecDb.exec(`CREATE VIRTUAL TABLE vec_items USING vec0(rowid INTEGER PRIMARY KEY, embedding float[${DIMS}])`);
+          const allContent = sessionDb
+            .prepare("SELECT rowid, content, session_id, source_type, source_id FROM search_index")
+            .all();
+          const count = await deps.indexContent(vecDb, allContent);
+          deps.runMaintenance(vecDb);
+          return { count };
+        } finally {
+          vecDb.close();
+        }
+      } finally {
+        sessionDb.close();
+      }
+    });
+    return ran ? value : { error: "Indexing already in progress. Try again shortly." };
+  }
+
+  const homeRoutes = {
+    "/v2/ping": () => ({ ok: true, protocol: PROTOCOL, ...deps.getIdentity() }),
+    "/v2/search": search,
+    "/v2/reindex": reindex,
+  };
+
   return async function handleRequest(req, res) {
     if (req.method !== "POST") {
       res.writeHead(404);
@@ -88,71 +154,41 @@ export function createHandler(deps) {
 
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString());
+    let body;
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString());
+    } catch {
+      send(res, 400, { error: "Request body is not valid JSON." });
+      return;
+    }
 
     try {
-      let result;
-      if (req.url === "/search") {
-        const vecDb = deps.openVectorDb();
-        try {
-          if (!deps.getIsIndexing()) {
-            deps.setIsIndexing(true);
-            try {
-              const sessionDb = deps.openSessionStore();
-              if (sessionDb) {
-                const unindexed = deps.getUnindexedContent(vecDb, sessionDb);
-                sessionDb.close();
-                if (unindexed.length > 0) await deps.indexContent(vecDb, unindexed);
-              }
-            } finally {
-              deps.setIsIndexing(false);
-            }
-          }
-          result = await deps.search(vecDb, body.query, body.limit || 10);
-        } finally {
-          vecDb.close();
+      const route = homeRoutes[req.url];
+      if (route) {
+        const problem = checkHome(body.home);
+        if (problem) {
+          send(res, 400, { error: problem });
+          return;
         }
-      } else if (req.url === "/reindex") {
-        if (deps.getIsIndexing()) {
-          result = { error: "Indexing already in progress. Try again shortly." };
-        } else {
-          deps.setIsIndexing(true);
-          const vecDb = deps.openVectorDb();
-          try {
-            vecDb.exec("DELETE FROM indexed_items");
-            vecDb.exec("DROP TABLE IF EXISTS vec_items");
-            vecDb.exec(`CREATE VIRTUAL TABLE vec_items USING vec0(rowid INTEGER PRIMARY KEY, embedding float[${DIMS}])`);
-            const sessionDb = deps.openSessionStore();
-            if (!sessionDb) {
-              result = { error: "Session store not found." };
-            } else {
-              const allContent = sessionDb
-                .prepare("SELECT rowid, content, session_id, source_type, source_id FROM search_index")
-                .all();
-              sessionDb.close();
-              const count = await deps.indexContent(vecDb, allContent);
-              deps.runMaintenance(vecDb);
-              result = { count };
-            }
-          } finally {
-            vecDb.close();
-            deps.setIsIndexing(false);
-          }
-        }
+        const home = deps.registry.touch(body.home);
+        send(res, 200, await home.hold(() => route(body.home, home, body)));
+      } else if (req.url === "/v2/health") {
+        const identity = deps.getIdentity();
+        const healthy = identity.ready ? await deps.healthCheck() : null;
+        send(res, 200, { ok: true, protocol: PROTOCOL, ...identity, healthy });
       } else if (req.url === "/ping") {
-        const identity = deps.getIdentity ? deps.getIdentity() : {};
-        result = { ok: true, ...identity };
+        // Pre-v2 servers kill a vector-memory server that doesn't answer their /ping; "ok but not
+        // ready" makes them back off. Pre-v2 proxies get the mismatch on their next search.
+        const identity = deps.getIdentity();
+        send(res, 200, { ...identity, ok: true, ready: false, protocol: PROTOCOL, error: mismatchMessage(identity.version) });
+      } else if (req.url === "/search" || req.url === "/reindex") {
+        send(res, 426, { error: mismatchMessage(deps.getIdentity().version) });
       } else {
         res.writeHead(404);
         res.end();
-        return;
       }
-
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(result));
     } catch (err) {
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: err.message }));
+      send(res, 500, { error: err.message });
     }
   };
 }

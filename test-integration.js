@@ -2,8 +2,8 @@
  * Integration tests for the MCP STDIO proxy + HTTP server pipeline.
  *
  * Spawns index.js (the proxy), which spawns vector-memory-server.js (the
- * HTTP server) on first tool call. All data goes to a temp directory via
- * VECTOR_MEMORY_DATA_DIR, leaving the real ~/.copilot/ untouched.
+ * HTTP server). Every proxy gets a temp Copilot home through COPILOT_HOME and
+ * a random test port, leaving the real ~/.copilot/ and the live server alone.
  *
  * Refs #5
  */
@@ -11,7 +11,10 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { createServer, request } from "node:http";
+import { execSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -112,150 +115,296 @@ function createMcpClient(env = {}) {
   return { initialize, callTool, listTools, request, kill, child };
 }
 
-// --- Integration tests ---
+// --- Fixtures and probes ---
 
-describe("MCP Integration (end-to-end)", { timeout: 180_000 }, () => {
-  let tmpDir;
+/** A temp Copilot home whose session-store.db holds the given turns. */
+function makeHome(contents) {
+  const dir = mkdtempSync(join(tmpdir(), "vector-memory-home-"));
+  if (contents) {
+    const db = new DatabaseSync(join(dir, "session-store.db"));
+    db.exec("CREATE TABLE search_index (content TEXT, session_id TEXT, source_type TEXT, source_id TEXT)");
+    const insert = db.prepare("INSERT INTO search_index VALUES (?, ?, ?, ?)");
+    contents.forEach((text, i) => insert.run(text, `session-${i}`, "turn", `turn-${i}`));
+    db.close();
+  }
+  return dir;
+}
+
+/** A free port chosen by the OS. Random picks can land in Windows' reserved (excluded) port ranges. */
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function post(port, path, body, timeoutMs = 10_000) {
+  return new Promise((resolve) => {
+    const data = JSON.stringify(body);
+    const req = request(`http://127.0.0.1:${port}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) },
+      timeout: timeoutMs,
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        let parsed = null;
+        try { parsed = JSON.parse(Buffer.concat(chunks).toString()); } catch {}
+        resolve({ status: res.statusCode, body: parsed });
+      });
+    });
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => { req.destroy(); resolve(null); });
+    req.end(data);
+  });
+}
+
+function listeningPid(port) {
+  const out = execSync("netstat -ano", { encoding: "utf-8", windowsHide: true });
+  for (const line of out.split("\n")) {
+    const cols = line.trim().split(/\s+/);
+    if (cols[1]?.endsWith(`:${port}`) && cols.includes("LISTENING")) return parseInt(cols.at(-1), 10);
+  }
+  return null;
+}
+
+function killPort(port) {
+  const pid = listeningPid(port);
+  if (pid && pid !== process.pid) try { process.kill(pid); } catch {}
+}
+
+async function waitFor(check, timeoutMs, intervalMs = 250) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return true;
+    await sleep(intervalMs);
+  }
+  return false;
+}
+
+const SERVER_JS = join(existsSync(join(__dirname, "node_modules", "better-sqlite3")) ? __dirname : join(__dirname, ".server"), "vector-memory-server.js");
+
+/** Starts a server directly on a port; resolves its exit code and stderr. */
+function runServer(port, timeoutMs = 60_000) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [SERVER_JS], {
+      env: { ...process.env, VECTOR_MEMORY_PORT: String(port), VECTOR_MEMORY_IDLE_TIMEOUT: "0" },
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
+    });
+    let stderr = "";
+    child.stderr.on("data", (c) => { stderr += c; });
+    const timer = setTimeout(() => child.kill(), timeoutMs);
+    child.on("exit", (code) => { clearTimeout(timer); resolve({ code, stderr }); });
+  });
+}
+
+const toolText = (resp) => resp.result?.content?.[0]?.text ?? JSON.stringify(resp.error);
+const FIRST_CALL_MS = 600_000; // first run may install server deps and download the model
+
+const DONUTS = "The raccoons keep their donut stash in the dumpster behind the bakery on Fifth Street.";
+const GARAGE = "Coco serves the quantized model from the inference box in the garage next to the network rack.";
+
+// --- One home, end to end ---
+
+describe("MCP proxy, one home", { timeout: 900_000 }, () => {
+  let home;
   let client;
-  let testPort;
+  let port;
 
   before(async () => {
-    // Create isolated temp data directory
-    tmpDir = mkdtempSync(join(tmpdir(), "vector-memory-test-"));
-
-    // Use a random high port to avoid conflicting with a running server
-    testPort = 40000 + Math.floor(Math.random() * 20000);
-
-    client = createMcpClient({
-      VECTOR_MEMORY_DATA_DIR: tmpDir,
-      VECTOR_MEMORY_PORT: String(testPort),
-      VECTOR_MEMORY_IDLE_TIMEOUT: "0", // disable idle shutdown
-    });
-
-    // Perform MCP handshake
+    home = makeHome([DONUTS]);
+    port = await freePort();
+    client = createMcpClient({ COPILOT_HOME: home, VECTOR_MEMORY_PORT: String(port), VECTOR_MEMORY_IDLE_TIMEOUT: "0" });
     const initResp = await client.initialize();
-    assert.ok(initResp.result, "initialize should return a result");
-    assert.ok(initResp.result.protocolVersion, "should include protocol version");
+    assert.ok(initResp.result?.protocolVersion, "initialize should return a protocol version");
   });
 
   after(async () => {
-    if (client) client.kill();
-
-    // Give child processes a moment to exit
-    await new Promise(r => setTimeout(r, 1000));
-
-    // Kill any server on our test port
-    try {
-      const { execSync } = await import("node:child_process");
-      const out = execSync("netstat -ano", { encoding: "utf-8", windowsHide: true });
-      for (const line of out.split("\n")) {
-        if (line.includes(`:${testPort}`) && line.includes("LISTENING")) {
-          const pid = parseInt(line.trim().split(/\s+/).pop());
-          if (!isNaN(pid) && pid > 0) {
-            try { process.kill(pid); } catch {}
-          }
-        }
-      }
-    } catch {}
-
-    // Clean up temp directory
-    if (tmpDir && existsSync(tmpDir)) {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
+    client?.kill();
+    await sleep(500);
+    killPort(port);
+    rmSync(home, { recursive: true, force: true });
   });
 
-  it("tools/list returns vector_search and vector_reindex", async () => {
-    const resp = await client.listTools();
-    assert.ok(resp.result, "should have result");
-    const tools = resp.result.tools;
-    assert.ok(Array.isArray(tools), "tools should be an array");
-
-    const names = tools.map(t => t.name).sort();
-    assert.deepEqual(names, ["vector_reindex", "vector_search"]);
-
-    // vector_search should have query and limit params
-    const searchTool = tools.find(t => t.name === "vector_search");
-    assert.ok(searchTool.inputSchema.properties.query, "vector_search should have query param");
-    assert.ok(searchTool.inputSchema.properties.limit, "vector_search should have limit param");
-
-    // vector_reindex should have no required params
-    const reindexTool = tools.find(t => t.name === "vector_reindex");
-    assert.ok(reindexTool, "vector_reindex should exist");
+  it("tools/list returns vector_search and vector_reindex, with no home parameter", async () => {
+    const tools = (await client.listTools()).result.tools;
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["vector_reindex", "vector_search"]);
+    const search = tools.find((t) => t.name === "vector_search");
+    assert.deepEqual(Object.keys(search.inputSchema.properties).sort(), ["limit", "query"]);
   });
 
-  it("vector_search with valid query returns results (empty DB = no results)", async () => {
-    const resp = await client.callTool("vector_search", { query: "test query", limit: 5 });
-    assert.ok(resp.result, "should have result");
-    assert.ok(Array.isArray(resp.result.content), "should have content array");
-    assert.equal(resp.result.content[0].type, "text");
-    const text = resp.result.content[0].text;
-    // Empty temp DB → "No results found." or worker error (acceptable on first run)
-    assert.ok(
-      text.includes("No results") ||
-      text.includes("score:") ||
-      text.includes("unavailable") ||
-      text.includes("Error"),
-      `Unexpected response: ${text.slice(0, 300)}`
-    );
+  it("vector_search finds this home's sessions", async () => {
+    const text = toolText(await client.callTool("vector_search", { query: "where is the donut stash", limit: 5 }, FIRST_CALL_MS));
+    assert.match(text, /dumpster behind the bakery/, text.slice(0, 300));
   });
 
   it("vector_search with missing query returns validation error", async () => {
     const resp = await client.callTool("vector_search", {});
-    // MCP SDK returns validation errors as result with isError: true
-    assert.ok(resp.result || resp.error, "should have result or error");
-    if (resp.result) {
-      assert.ok(resp.result.isError, "should be flagged as error");
-      assert.ok(resp.result.content[0].text.includes("invalid") ||
-                resp.result.content[0].text.includes("Invalid") ||
-                resp.result.content[0].text.includes("required"),
-        `Expected validation error, got: ${resp.result.content[0].text.slice(0, 200)}`);
-    }
+    assert.ok(resp.result?.isError || resp.error, "should be flagged as error");
   });
 
   it("vector_search with invalid limit type returns validation error", async () => {
     const resp = await client.callTool("vector_search", { query: "test", limit: "not a number" });
-    assert.ok(resp.result || resp.error, "should have result or error");
-    if (resp.result) {
-      assert.ok(resp.result.isError, "should be flagged as error");
-      assert.ok(resp.result.content[0].text.includes("invalid") ||
-                resp.result.content[0].text.includes("Invalid") ||
-                resp.result.content[0].text.includes("number"),
-        `Expected type validation error, got: ${resp.result.content[0].text.slice(0, 200)}`);
-    }
+    assert.ok(resp.result?.isError || resp.error, "should be flagged as error");
   });
 
-  it("vector_reindex returns count or session store message", async () => {
-    const resp = await client.callTool("vector_reindex", {});
-    assert.ok(resp.result, "should have result");
-    assert.ok(Array.isArray(resp.result.content), "should have content array");
-    const text = resp.result.content[0].text;
-    assert.ok(
-      text.includes("Reindexed") ||
-      text.includes("Session store") ||
-      text.includes("not found") ||
-      text.includes("unavailable") ||
-      text.includes("Error"),
-      `Expected reindex result or error message, got: ${text.slice(0, 300)}`
-    );
+  it("vector_reindex rebuilds this home's index", async () => {
+    assert.match(toolText(await client.callTool("vector_reindex", {})), /Reindexed 1 items/);
   });
 
   it("calling unknown tool returns error", async () => {
     const resp = await client.callTool("nonexistent_tool", {});
-    // MCP SDK returns unknown tool as either error or result with isError
-    assert.ok(
-      resp.error || (resp.result && resp.result.isError),
-      `Expected error for unknown tool, got: ${JSON.stringify(resp.result || resp.error).slice(0, 200)}`
-    );
+    assert.ok(resp.error || resp.result?.isError);
   });
 
-  it("PID file is created in temp data dir", async () => {
-    // The server should have written its PID file to our temp dir
-    const pidFile = join(tmpDir, "vector-memory.pid");
-    // Give the server a moment if it's still starting
-    for (let i = 0; i < 10; i++) {
-      if (existsSync(pidFile)) break;
-      await new Promise(r => setTimeout(r, 500));
+  it("keeps its index in the home and writes no pidfile", () => {
+    assert.ok(existsSync(join(home, "vector-index.db")), "vector-index.db should be in the home");
+    assert.ok(!existsSync(join(home, "vector-memory.pid")), "no pidfile");
+  });
+
+  it("creates no index for a home without a session store", async () => {
+    const empty = makeHome(null);
+    try {
+      const res = await post(port, "/v2/search", { home: empty, query: "anything" }, 60_000);
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body, []);
+      assert.ok(!existsSync(join(empty, "vector-index.db")));
+    } finally {
+      rmSync(empty, { recursive: true, force: true });
     }
-    assert.ok(existsSync(pidFile), "PID file should exist in temp data dir (not ~/.copilot/)");
+  });
+
+  it("a second server started on the port backs off from this healthy one", async () => {
+    const owner = listeningPid(port);
+    const { code } = await runServer(port);
+    assert.equal(code, 0);
+    assert.equal(listeningPid(port), owner, "the running server should be untouched");
+  });
+
+  it("rejects a request without a home, and pre-v2 requests", async () => {
+    assert.equal((await post(port, "/v2/search", { query: "x" })).status, 400);
+    const legacy = await post(port, "/search", { query: "x" });
+    assert.equal(legacy.status, 426);
+    assert.match(legacy.body.error, /Restart this Copilot session/);
+  });
+});
+
+// --- Two homes, one server ---
+
+describe("MCP proxy, two homes share one server", { timeout: 900_000 }, () => {
+  const IDLE_SECONDS = 4;
+  let homeA, homeB, clientA, clientB, port, serverPid;
+
+  before(async () => {
+    homeA = makeHome([DONUTS]);
+    homeB = makeHome([GARAGE]);
+    port = await freePort();
+    const env = { VECTOR_MEMORY_PORT: String(port), VECTOR_MEMORY_IDLE_TIMEOUT: String(IDLE_SECONDS / 60) };
+    clientA = createMcpClient({ ...env, COPILOT_HOME: homeA });
+    clientB = createMcpClient({ ...env, COPILOT_HOME: homeB });
+    await clientA.initialize();
+    await clientB.initialize();
+  });
+
+  after(async () => {
+    clientA?.kill();
+    clientB?.kill();
+    await sleep(500);
+    killPort(port);
+    for (const dir of [homeA, homeB]) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("each home searches only its own sessions", async () => {
+    const a = toolText(await clientA.callTool("vector_search", { query: "inference box in the garage", limit: 5 }, FIRST_CALL_MS));
+    const b = toolText(await clientB.callTool("vector_search", { query: "donut stash dumpster", limit: 5 }, FIRST_CALL_MS));
+    assert.match(a, /dumpster/);
+    assert.doesNotMatch(a, /garage/);
+    assert.match(b, /garage/);
+    assert.doesNotMatch(b, /dumpster/);
+  });
+
+  it("both proxies use the same server, and each home has its own index", () => {
+    serverPid = listeningPid(port);
+    assert.ok(serverPid, "a server should be listening");
+    assert.ok(existsSync(join(homeA, "vector-index.db")));
+    assert.ok(existsSync(join(homeB, "vector-index.db")));
+  });
+
+  it("an idle home is released while the other stays live", async () => {
+    clientA.kill();
+    const deadline = Date.now() + (IDLE_SECONDS + 4) * 1000;
+    while (Date.now() < deadline) {
+      await post(port, "/v2/ping", { home: homeB }); // stand in for B's 2-minute keepalive
+      await sleep(1000);
+    }
+    const logA = join(homeA, "vector-memory-server.log");
+    const logB = join(homeB, "vector-memory-server.log");
+    assert.ok(existsSync(logA) && /released/.test(readFileSync(logA, "utf-8")), "home A should be released");
+    assert.ok(!existsSync(logB) || !/released/.test(readFileSync(logB, "utf-8")), "home B should still be live");
+    assert.equal(listeningPid(port), serverPid, "the server should still be running");
+  });
+
+  it("the server exits once every home is idle", async () => {
+    clientB.kill();
+    const gone = await waitFor(() => listeningPid(port) === null, (IDLE_SECONDS + 8) * 1000);
+    assert.ok(gone, "the server should exit after the last home is released");
+  });
+});
+
+// --- Old server on the port ---
+
+describe("MCP proxy facing a pre-v2 server", { timeout: 120_000 }, () => {
+  let fake, port, home, client;
+  const hits = [];
+
+  before(async () => {
+    port = await freePort();
+    home = makeHome([DONUTS]);
+    // Stands in for vector-memory 1.6.x: answers /ping, knows nothing about /v2.
+    fake = createServer((req, res) => {
+      hits.push(req.url);
+      if (req.url === "/ping") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, user: process.env.USERNAME, version: "1.6.1", ready: true }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await new Promise((r) => fake.listen(port, "127.0.0.1", r));
+    client = createMcpClient({ COPILOT_HOME: home, VECTOR_MEMORY_PORT: String(port), VECTOR_MEMORY_IDLE_TIMEOUT: "0" });
+    await client.initialize();
+  });
+
+  after(async () => {
+    client?.kill();
+    await new Promise((r) => fake.close(r));
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("vector_search reports the old server instead of using it", async () => {
+    const text = toolText(await client.callTool("vector_search", { query: "donuts" }, 60_000));
+    assert.match(text, /1\.6\.1/);
+    assert.match(text, /older|pre-v2|protocol/i);
+  });
+
+  it("a new server started on its port refuses to take over", async () => {
+    const { code, stderr } = await runServer(port);
+    assert.equal(code, 1);
+    assert.match(stderr, /older vector-memory server \(1\.6\.1, pre-v2 protocol\)/);
+    assert.equal(listeningPid(port), process.pid, "the old server should still own the port");
+  });
+
+  it("never launches a server over it and never kills it", async () => {
+    await sleep(2000);
+    assert.equal(listeningPid(port), process.pid, "the fake server should still own the port");
+    assert.ok(hits.includes("/ping"), "the proxy should have identified it through /ping");
   });
 });

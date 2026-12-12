@@ -51,7 +51,7 @@
     "offline"
   ],
   "scripts": {
-    "lint": "eslint index.js vector-memory-server.js embed-worker.js embed-pool.js lib.js",
+    "lint": "eslint index.js vector-memory-server.js embed-worker.js embed-pool.js lib.js homes.js",
     "test": "node --test test.js",
     "test:integration": "node --test test-integration.js",
     "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 --test-coverage-exclude=test.js --test-coverage-exclude=test-integration.js test.js",
